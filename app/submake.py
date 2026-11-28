@@ -685,6 +685,45 @@ async def _runner() -> None:
             STATE.update(running=False, file_id=None, label="", stage="", pct=0.0, note="")
 
 
+def english_inside(path: str, minutes: float) -> str:
+    """The English dialogue subtitle track this file ALREADY carries, in
+    words - or ''. Asked of the file itself, not of what nuarr has on record.
+
+    WHY THE FILE AND NOT THE RECORD. The need check (subneed) answers "wants
+    subtitles" for an English-audio file whose tracks have not been READ yet -
+    a file replaced a minute ago - and the library switch queues it for the
+    maker straight away. The tracks are read two minutes later and the
+    verdict goes back to fine, but the job is already queued, and the maker
+    spent ten minutes of GPU making a track for a file with two English
+    tracks inside (The Blacklist S01E22, 2026-11-28; 41 files in all). One
+    mkvmerge -J before the work is the check that cannot be stale.
+
+    Counted: English, text, not nuarr's own, not signs/forced/marker by title,
+    and - where the container says how many lines it has - at least 4 a
+    minute, which is dialogue and not a signs track with a plain name."""
+    if not path.lower().endswith(".mkv"):
+        return ""
+    try:
+        from . import subembed
+        for t in _mkvj(path).get("tracks", []):
+            if t.get("type") != "subtitles":
+                continue
+            pr = t.get("properties") or {}
+            name = str(pr.get("track_name") or "")
+            if pr.get("language") not in ("eng", "en") or "nuarr" in name.lower():
+                continue
+            if not any(k in (t.get("codec") or "") for k in ("SubRip", "SubStationAlpha", "SSA", "ASS")):
+                continue
+            if subembed._track_class(name, bool(pr.get("forced_track"))) not in ("full", "sdh"):
+                continue
+            n = int(pr.get("tag_number_of_frames") or pr.get("num_index_entries") or 0)
+            if n and minutes > 1 and n / minutes >= 4:
+                return f'"{name or "English"}", {n:,} lines'
+    except Exception:                                            # noqa: BLE001
+        pass
+    return ""
+
+
 async def _one(file_id: int, overwrite: bool, by: str = "you", dub: bool = False) -> None:
     from .jobs import _ffmpeg_exe
     r = _row(file_id)
@@ -714,6 +753,21 @@ async def _one(file_id: int, overwrite: bool, by: str = "you", dub: bool = False
         _remember({"at": time.time(), "file_id": file_id, "label": label, "ok": False,
                    "why": "an English subtitle is already beside it"})
         return
+    if not dub and not overwrite:
+        got_e = await asyncio.to_thread(english_inside, r["path"], float(r["duration"] or 0) / 60.0)
+        if got_e:
+            _remember({"at": time.time(), "file_id": file_id, "label": label, "ok": False, "by": by,
+                       "why": f"already has English subtitles inside - {got_e}; nothing was made"})
+            joblog.log(f"subtitle maker: {label} - already carries English subtitles ({got_e}); "
+                       "nothing was made", "info")
+            # the need check judged it before its tracks were read: read them, judge again
+            try:
+                from . import subscan, subneed
+                await asyncio.to_thread(subscan.scan_one, int(file_id))
+                await asyncio.to_thread(subneed.check_one, int(file_id))
+            except Exception:                                    # noqa: BLE001
+                pass
+            return
     lang = "eng" if dub else _lang_of(r)
     from . import outside as _out
     _out.start("submake", file_id)

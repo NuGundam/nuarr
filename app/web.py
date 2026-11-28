@@ -11494,6 +11494,22 @@ def api_submake_quality():
     return subquality.summary() | {"fix": subfixlines.status()}
 
 
+@app.post("/api/submake/remove-unneeded")
+async def api_submake_remove_unneeded():
+    """Take nuarr's made track out of files that already had English subtitles."""
+    from . import subunmake
+    if subunmake.STATE["running"]:
+        return {"ok": False, "why": "already running"}
+    asyncio.create_task(subunmake.run())
+    return {"ok": True}
+
+
+@app.get("/api/submake/remove-unneeded")
+def api_submake_remove_unneeded_status():
+    from . import subunmake
+    return subunmake.status()
+
+
 @app.post("/api/submake/fix-untranslated")
 async def api_submake_fix_untranslated():
     """Translate the lines still in another language, in tracks already made."""
