@@ -1102,6 +1102,47 @@ def _top(file_id) -> bool:
         return False
 
 
+def _fit_to_length(srt: str, dur: float) -> tuple:
+    """No subtitle line outlives the picture. -> (srt, lines changed).
+
+    A line that ends after the last frame makes mkvmerge write a file that
+    RUNS LONGER than the original, and the read-back before the swap refuses
+    a rebuilt file more than 2 s off - rightly, that check is what catches a
+    truncated copy. Three made tracks sat in Pending for ten days on exactly
+    that: a last line ending 2-3 s past the end, refused on every retry. A
+    line that starts at or after the end is dropped; one that only runs over
+    is cut at the end."""
+    from . import substyle
+    if not dur or dur < 60:
+        return srt, 0
+
+    def secs(t):
+        h, m, s = t.replace(",", ".").split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+
+    def stamp(x):
+        ms = int(round(x * 1000))
+        return "%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+
+    out, changed = [], 0
+    for a, z, body in substyle.srt_cues(srt):
+        try:
+            s, e = secs(a), secs(z)
+        except Exception:                                        # noqa: BLE001
+            out.append((a, z, body))
+            continue
+        if s >= dur - 0.3:
+            changed += 1
+            continue
+        if e > dur - 0.05:
+            z = stamp(dur - 0.05)
+            changed += 1
+        out.append((a, z, body))
+    if not changed or not out:
+        return srt, 0
+    return "\n\n".join(f"{i}\n{a} --> {z}\n{b}" for i, (a, z, b) in enumerate(out, 1)) + "\n", changed
+
+
 def restyle_one(file_id: int, style: str = "", srt_text: str = "", add: bool = False,
                 track: str = TRACK_NAME, default: bool = True, force: bool = False) -> dict:
     """Rewrite one made subtitle in the style its group has now. With
@@ -1167,6 +1208,14 @@ def restyle_one(file_id: int, style: str = "", srt_text: str = "", add: bool = F
         t, was, srt = None, "none", srt_text
     if len(substyle.srt_cues(srt)) < (1 if srt_text else 3):
         return {"ok": False, "why": "could not read the track back out"}
+    try:
+        _dur = float((j.get("container") or {}).get("properties", {}).get("duration") or 0) / 1e9
+        srt, _cut = _fit_to_length(srt, _dur)
+        if _cut:
+            joblog.log(f"subtitle maker: {label} - {_cut} line(s) ran past the end of the picture; "
+                       "cut to fit so the file keeps its length", "info")
+    except Exception:                                            # noqa: BLE001
+        pass
     work = os.path.join(str(DATA_DIR), f"restyle.{file_id}" + (".srt" if style == "plain" else ".ass"))
     with open(work, "w", encoding="utf-8" if style == "plain" else "utf-8-sig") as f:
         f.write(srt if style == "plain" else substyle.to_ass(srt, style, label, top=_top(file_id)))

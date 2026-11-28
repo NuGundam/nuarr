@@ -1744,11 +1744,24 @@ def pending_state(file_id: int, prepared_at: float) -> dict:
             return {"state": "orphaned", "collect": False,
                     "why": "ORPHANED - the file these belong to is gone"}
         live = cur.execute(
-            "SELECT kind, state FROM jobs WHERE file_id=? AND state IN "
+            "SELECT kind, state, error, not_before FROM jobs WHERE file_id=? AND state IN "
             "('queued','running','deferred') ORDER BY created_at DESC LIMIT 1",
             (int(file_id),)).fetchone()
         if live:
             k = live["kind"]
+            # A JOB THAT HAS ALREADY TRIED SAYS WHAT STOPPED IT. "a queued
+            # submake job will embed them" read the same on the first minute
+            # and on the tenth day of the same refusal.
+            err = str(live["error"] or "")
+            if k == "submake" and live["state"] == "queued" and "go inside the file" in err:
+                why = err.split("go inside the file:", 1)[-1].strip()
+                for tail in (" putting the subtitles made earlier", " putting it inside"):
+                    why = why.split(tail)[0]
+                nb = float(live["not_before"] or 0)
+                when = ("tries again at " + time.strftime("%H:%M", time.localtime(nb))
+                        if nb > time.time() else "next in the Subtitle maker's queue")
+                return {"state": "waiting", "collect": False, "retry": True,
+                        "why": f"made, not inside the file yet: {why.strip(' -') or 'not known'} \u00b7 {when}"}
             return {"state": "waiting", "collect": False,
                     "why": (f"a {live['state']} transcode will carry them in"
                             if k == "transcode"
@@ -1817,6 +1830,15 @@ def sweep_pending(root: str | None = None, force: bool = False) -> int:
             v = pending_state(fid, at)
         except Exception:                                    # noqa: BLE001
             continue
+        if v["state"] == "waiting":
+            # made already: its embed-only job goes ahead of the full makes
+            try:
+                from .db import cursor as _cursor
+                with _cursor() as cur:
+                    cur.execute("UPDATE jobs SET priority=1 WHERE file_id=? AND kind='submake' "
+                                "AND state='queued' AND priority>1", (fid,))
+            except Exception:                                # noqa: BLE001
+                pass
         old = now - at
         if v["state"] in ("spent", "orphaned") or (
                 v["state"] == "stranded" and old > STRANDED_KEEP_S):

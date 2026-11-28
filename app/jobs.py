@@ -5625,6 +5625,16 @@ async def _submake_job(w: Worker) -> None:
         # Pending panel: a transcode carries it in, or Collect does.
         if _DEFERS.get(job.id, 0) < 6:
             _defer(job, why)
+            # TO THE FRONT, NOT THE BACK. _defer adds 5 to the priority each
+            # time, which is right for a job that would cost the lane minutes
+            # again - and exactly wrong here: the subtitles are MADE, what is
+            # owed is a few seconds of putting them in, and it was waiting
+            # behind a hundred full makes (a day of GPU) to try.
+            try:
+                with cursor() as cur:
+                    cur.execute("UPDATE jobs SET priority=1 WHERE job_id=?", (job.id,))
+            except Exception:                                    # noqa: BLE001
+                pass
             return
         _finish(job, "failed", before, after,
                 why + " - left in subs-pending for the next rewrite of the file, or Collect")
