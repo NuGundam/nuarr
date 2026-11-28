@@ -28259,6 +28259,24 @@ let _poolUse={}, _poolCap={};
 // 2 s poll, so a ghost survives a repaint - _fading is keyed on an expiry
 // timestamp rather than on "cleared next tick" precisely so that is safe.
 const FADE_MS=2600, FADE_SLOW_MS=8000;
+// THE ARR STEP OUTLIVES THE WORKER - see jobs.AFTERCARE. A finished encode or
+// remux keeps its step line, every step ticked but the last, which follows
+// the hand-off to Sonarr/Radarr and ticks when the arr has been told. The card
+// waits for that (up to AFT_WAIT_MS), then fades as usual.
+const AFT_WAIT_MS=45000, AFT_SHOW_MS=3500;
+const _cardW=new Map();
+function aftOK(w){ return !!w && !(w.steps&&w.steps.length) && (w.pool==='encode'||w.pool==='passthrough'); }
+function aftLine(w, a){
+  const cs=cardSteps(Object.assign({}, w, {stage:'done'})); if(!cs) return '';
+  const last=cs.names.length-1;
+  const pending=!a || a.state==='asking', bad=!!a && a.state==='failed';
+  return '<div class="stepline">'+cs.names.map((n,i)=>{
+    if(i<last) return `<span class="stp done"><b>\u2713</b>${esc(n)}</span>`;
+    const note=`<span class="stpnote">${esc(a ? a.note : 'handing over')}</span>`;
+    if(pending||bad) return `<span class="stp now${bad?' held':''}">${esc(n)}${note}</span>`;
+    return `<span class="stp done aftok"><b>\u2713</b>${esc(n)}${note}</span>`;
+  }).join('<span class="stpsep">\u203a</span>')+'</div>';
+}
 let _cardHtml=new Map(), _fading=new Map(), _lastRunIds=new Set();
 // job_id -> the phase its bar was last drawn in. Used only to decide whether
 // the width change should animate; a phase switch resets the bar and easing
@@ -28707,6 +28725,7 @@ function paintRunning(j){
       </div>`;
       // Keep the last painted card so it can be faded out when the job ends.
       _cardHtml.set(w.job_id, card);
+      _cardW.set(w.job_id, w);
       // Fade a card IN only on its first appearance. Re-running the animation
       // on every 2 s repaint would make every running card pulse forever.
       // NOTE the missing '>' in the match. The card opens
@@ -28829,8 +28848,22 @@ function paintRunning(j){
         // (the watch box is optional). Remove the inner line instead - same
         // result, no chance of eating the card's own closing tag.
         .replace(/<div class="dim mono wkline">[\s\S]*?<\/div>/, '');
-      _fading.set(id, {html, until:nowMs+hold, at:nowMs, hold, fk});
+      const lw=_cardW.get(id);
+      const aft = st==='done' && aftOK(lw);
+      const html2 = aft
+        ? html.replace(/<div class="socrzone">/, `<div class="stepzone" style="--c:var(--ok)">@@AFT@@</div><div class="socrzone">`)
+        : html;
+      _fading.set(id, {html:html2, until:nowMs+hold, at:nowMs, hold, fk, aft, w:lw});
     }
+  }
+  // a finished card whose arr step is still going stays until it settles
+  const _aft = j.aftercare || {};
+  for(const [id, f] of _fading){
+    if(!f.aft) continue;
+    const a=_aft[id];
+    if((!a || a.state==='asking') && nowMs-f.at < AFT_WAIT_MS) f.until=Math.max(f.until, nowMs+FADE_MS);
+    else if(a && a.state!=='asking' && !f.settled){ f.settled=nowMs; f.until=Math.max(f.until, nowMs+AFT_SHOW_MS); }
+    f.hold=f.until-f.at;
   }
   for(const [id, f] of [..._fading]) if(f.until <= nowMs) _fading.delete(id);
 
@@ -28841,13 +28874,18 @@ function paintRunning(j){
   // many ghosts as there are genuinely free slots, dropping the oldest first.
   const totalCap = Object.values(j.capacity || {}).reduce((a,b)=>a+b, 0);
   const freeSlots = Math.max(0, totalCap - j.running.length);
-  while(_fading.size > freeSlots) _fading.delete(_fading.keys().next().value);
+  // ...except a finished encode/remux still showing its arr step: that lasts
+  // seconds, and dropping it is exactly how the step was never seen.
+  for(const [id, f] of [..._fading]){
+    if([..._fading.values()].filter(x=>!x.aft).length <= freeSlots) break;
+    if(!f.aft) _fading.delete(id);
+  }
   _lastRunIds = live;
   for(const id of _cardHtml.keys())
-    if(!live.has(id) && !_fading.has(id)) _cardHtml.delete(id);
+    if(!live.has(id) && !_fading.has(id)){ _cardHtml.delete(id); _cardW.delete(id); }
 
-  for(const f of _fading.values())
-    html += f.html.replace('<div class="wk"',
+  for(const [fid, f] of _fading)
+    html += f.html.replace('@@AFT@@', f.aft ? aftLine(f.w, _aft[fid]) : '').replace('<div class="wk"',
       `<div class="wk fading fate-${f.fk}" style="--ge:${-(nowMs-f.at)}ms;--hold:${(f.hold-600)/1000}s"`);
 
   // A ghost stands in the slot the job just vacated, so the panel keeps the

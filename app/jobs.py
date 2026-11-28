@@ -7288,6 +7288,28 @@ async def _transcode(w: Worker, probe_data: dict) -> None:
     w.set_stage("done")
 
 
+# THE STEP AFTER THE WORKER HAS LEFT. _post_commit hands the arr its part and
+# returns at once (see its docstring), so a card's "update Sonarr/Radarr" step
+# lasted milliseconds and the card said done before the arr had been asked
+# anything. Erik: "it never hit the arrs bubble, it just said done and went
+# away". What happens to the hand-off is kept here per job for a few minutes,
+# and the finished card follows it until the arr has answered.
+AFTERCARE: dict[str, dict] = {}
+
+
+def _aftercare(job_id: str, state: str, note: str = "", arr: str = "") -> None:
+    """state: asking (still going) | told | queued | none | failed."""
+    now = time.time()
+    a = AFTERCARE.setdefault(job_id, {"t0": now})
+    a.update(state=state, note=note, at=now)
+    if arr:
+        a["arr"] = arr
+    if state != "asking":
+        a["end"] = now
+    for k in [k for k, v in AFTERCARE.items() if now - v.get("t0", now) > 600]:
+        AFTERCARE.pop(k, None)
+
+
 async def _post_commit(job: Job) -> None:
     """Hand the file off to the arr WITHOUT holding a worker slot.
 
@@ -7337,10 +7359,12 @@ async def _post_commit(job: Job) -> None:
     if not row or not row["arr_name"] or not row["arr_parent_id"]:
         joblog.log("no arr record for this file - skipping refresh/rename",
                    "debug", job.id)
+        _aftercare(job.id, "none", "no arr manages this file - nothing to tell")
         return
 
     cfg = next((c for c in SETTINGS.arrs if c.name == row["arr_name"]), None)
     if not cfg:
+        _aftercare(job.id, "none", f"{row['arr_name']} is not set up here - nothing to tell")
         return
 
     # Fire the refresh and move on. Debounced per parent so a finishing season
@@ -7373,9 +7397,11 @@ async def _post_commit(job: Job) -> None:
                 # notify_file_changed sends Rescan*, not Refresh* - the file
                 # changed on disk, the show's metadata did not.
                 await client.notify_file_changed(row["arr_parent_id"])
+                _aftercare(job.id, "told", f"{cfg.name} is re-reading the file \u00b7 rename queued")
             except Exception as e:
                 joblog.log(f"refresh kick failed (rename queue will retry): {e}",
                            "debug", job.id)
+                _aftercare(job.id, "failed", f"{cfg.name} did not answer - the rename queue will retry")
             finally:
                 await client.close()
             # A RESCAN DOES NOT FIX THE LANGUAGE FIELD. It re-reads mediaInfo,
@@ -7405,12 +7431,15 @@ async def _post_commit(job: Job) -> None:
                 # how a line that has been failing every time went unread.
                 joblog.log(f"could not correct the arr's language field: "
                            f"{type(e).__name__}: {e}", "debug", job.id)
+        _aftercare(job.id, "asking", f"asking {cfg.name} to re-read the file", cfg.name)
         asyncio.create_task(_kick())
         joblog.log(f"asked {cfg.name} to re-read this file; rename handled by "
                    f"the retry queue", "info", job.id)
     else:
         joblog.log(f"{cfg.name} refreshed this title {age:.0f}s ago - rename "
                    f"queued", "debug", job.id)
+        _aftercare(job.id, "queued", f"{cfg.name} re-read this title {age:.0f}s ago \u00b7 rename queued",
+                   cfg.name)
 
     # The queue owns the rename from here: it forces its own refresh before
     # planning, so it can never ask against stale mediainfo.
@@ -8846,6 +8875,7 @@ def live_snapshot() -> dict:
         # How the recently-finished jobs ended, so a ghost card can say what
         # actually happened instead of assuming success. See FATE.
         "fate": dict(FATE), "fate_why": dict(FATE_WHY),
+        "aftercare": {k: v for k, v in AFTERCARE.items() if time.time() - v.get("t0", 0) < 300},
         "live": True,          # tells the painter there is no recent/queue here
     }
 
