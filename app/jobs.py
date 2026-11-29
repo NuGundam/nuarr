@@ -1191,6 +1191,10 @@ class Worker:
                     "why": "moving the finished file into place"
                            if st == "committing" else st}
         if kind == "transcode":
+            if st.startswith("finding quality"):
+                return {"tool": "ffmpeg + VMAF", "hw": fam_word.split(" ")[0] + " + CPU",
+                        "why": "short sample encodes at several quality settings, each scored "
+                               "against the source on the processor"}
             if st == "encoding":
                 if getattr(p, "encode", False):
                     # THE DECODE PATH IS WHATEVER build_ffmpeg DECIDED, not a

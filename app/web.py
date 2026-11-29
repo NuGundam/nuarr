@@ -29074,7 +29074,11 @@ function barState(w, poolCol){
 function cardSteps(w){
   if(w.steps && w.steps.length) return {names:w.steps, at:Math.max(0, w.step||0)};
   if(w.pool!=='encode' && w.pool!=='passthrough') return null;
-  const vm = !!(w.vmaf_stage || (w.vmaf_result && Object.keys(w.vmaf_result).length));
+  // "finding quality (VMAF)" is its own stage name on the feed; it was not in
+  // the list below, so the whole step line vanished for the length of the
+  // quality search - the longest wait before an encode starts.
+  const fq = /^finding quality/i.test(w.stage||'');
+  const vm = fq || !!(w.vmaf_stage || (w.vmaf_result && Object.keys(w.vmaf_result).length));
   const names = ['probe','prepare'].concat(vm?['find quality']:[],
       [w.pool==='encode'?'encode':'copy','move into the library','update Sonarr/Radarr']);
   const s = w.stage||'';
@@ -29082,6 +29086,7 @@ function cardSteps(w){
   const found = w.vmaf_result && Object.keys(w.vmaf_result).length;
   const at = (s==='starting'||s==='probing') ? 0
     : s==='handlers' ? 1
+    : fq ? work-1
     : s==='encoding' ? ((vm && !found && w.vmaf_stage) ? work-1 : work)
     // held at the door of the library: for DrivePool, or for Plex to finish
     // reading the file - the step is the same, the card says which

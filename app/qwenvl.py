@@ -455,7 +455,7 @@ def as_running() -> list:
              "stage": stage, "progress": pct, "elapsed_s": el, "eta_est": True,
              "plan": "the reader of last resort: a subtitle picture OCR doubted, read by a vision model",
              "why_pool": "GPU through Ollama - loaded on demand, let go after a minute idle",
-             "doing": {"tool": (live.get("model") or model()) if reading else model(), "hw": "GPU",
+             "doing": {"tool": (live.get("model") or model()) if reading else model(), "hw": "LLM · GPU",
                        "why": "reading" if reading else "waiting to unload"},
              "disk": "", "dest_disk": "", "fps": 0.0, "speed": 0.0,
              "paused_for_viewer": False, "paused_for_load": False, "cancelled": False, "by_bytes": False,

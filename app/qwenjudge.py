@@ -529,7 +529,7 @@ def as_running() -> list:
         "why_pool": ("The Qwen judge: for the burned-in subtitle check. It reads the lines the "
                      "picture check kept, with a language model, and stores the chance they are "
                      "dialogue - which the sure % shows, and counts once switched on."),
-        "doing": {"tool": "Qwen2.5-7B (CTranslate2)", "hw": "GPU", "why": "judging"},
+        "doing": {"tool": "Qwen2.5-7B (CTranslate2)", "hw": "LLM · GPU", "why": "judging"},
         "actions": [{"kind": "subtitle", "what": "judge burned-in words",
                      "why": "the rules could not always tell dialogue from logos and title cards",
                      "detail": ""}],

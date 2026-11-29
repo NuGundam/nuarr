@@ -772,7 +772,7 @@ def as_running() -> list:
              "file": STATE["label"], "stage": STATE["stage"], "progress": pct, "elapsed_s": round(el),
              "eta_s": None, "eta_est": True, "plan": "the second opinion: Whisper listens where the lines are, "
              "and the three engines' votes decide", "why_pool": "GPU - the heavy lane",
-             "doing": {"tool": "Whisper + Qwen + the readers", "hw": "GPU", "why": STATE["stage"]},
+             "doing": {"tool": "Whisper + Qwen + the readers", "hw": "GPU · LLM", "why": STATE["stage"]},
              "disk": _out.disk_of(STATE["file_id"]), "dest_disk": "", "fps": 0.0, "speed": 0.0,
              "paused_for_viewer": False, "paused_for_load": False, "cancelled": False, "by_bytes": False,
              **_out.fields("verify", pct)}]
