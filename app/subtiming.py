@@ -211,7 +211,13 @@ def _label(path: str) -> str:
 # shape the planner nested a full scan of subtiming inside the files loop -
 # minutes a tick, every two minutes, so the checker managed 35 an hour
 # against a cap of 200. NOT EXISTS is a key lookup per file: 3.4 s.
-_UNCHECKED = "NOT EXISTS (SELECT 1 FROM subtiming t WHERE t.file_id=f.id AND ABS(t.mtime - f.mtime) <= 2)"
+# LEFT ALONE BEFORE 2026-11-28 = OFFERED ONCE MORE. The script alignment
+# (subalign) can save tracks the old line-by-line repair gave up on; a file
+# left alone or whose fix failed before it existed is checked again, once -
+# the new row's "at" is after ALIGN_AT, so it is not offered a third time.
+ALIGN_AT = 1795933200
+_UNCHECKED = ("NOT EXISTS (SELECT 1 FROM subtiming t WHERE t.file_id=f.id AND ABS(t.mtime - f.mtime) <= 2 "
+              f"AND NOT (t.at < {ALIGN_AT} AND (t.verdict IN ('uneven','messy') OR t.action LIKE 'fix failed%')))")
 
 
 def backlog_per_hour() -> int:
@@ -293,7 +299,7 @@ def _measure(path: str, tracks: str = "", check_only: bool = False, words_always
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                          errors="replace", cwd=root, creationflags=NO_WINDOW | 0x00004000,   # below normal
                          startupinfo=hidden_si(), stdin=subprocess.DEVNULL,
-                         env=(dict(os.environ, **({"NUARR_WORDS_ALWAYS": "1"} if words_always else {}),
+                         env=(dict(os.environ, **({"NUARR_WORDS_ALWAYS": "1", "NUARR_WORDS_BIG": "1"} if words_always else {}),
                                    **({"NUARR_WORDS_CHECK": "1"} if words_check else {}))
                               if (words_always or words_check) else None))
     _out.set_pid(key, p.pid)
@@ -345,9 +351,18 @@ def _retime(path: str, ords: list) -> dict:
     out: dict = {}
     st, key = _st(), _key()
     from . import outside as _out
+    # large-v3 when the card can make room for it within a minute, else small
+    small = []
+    try:
+        from . import gpubudget as _gb
+        st["stage"] = "method 3 \u00b7 making room on the card for Whisper large-v3"
+        if not _gb.make_room(_gb.COST_GB["whisper"], "subtiming", 60)[0]:
+            small = ["--small"]
+    except Exception:                                            # noqa: BLE001
+        pass
     with tempfile.TemporaryDirectory(prefix="nuarr_retime_") as td:
         p = subprocess.Popen([py, "-m", "app.subtiming_worker", "--src", path, "--tracks",
-                              ",".join(str(o) for o in ords), "--retime-out", td],
+                              ",".join(str(o) for o in ords), "--retime-out", td] + small,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", cwd=root, creationflags=NO_WINDOW | 0x00004000,
                              startupinfo=hidden_si(), stdin=subprocess.DEVNULL)
@@ -359,7 +374,8 @@ def _retime(path: str, ords: list) -> dict:
                     try:
                         i, n = ln.split()[1].split("/")
                         st["pct"] = 36.0 + 40.0 * int(i) / max(1, int(n))
-                        st["stage"] = "method 3 · line-by-line retime - hearing every line"
+                        st["stage"] = ln.split(" ", 2)[2].strip() if len(ln.split(" ", 2)) > 2 \
+                            else "method 3 · hearing every word"
                     except Exception:                            # noqa: BLE001
                         pass
         th = threading.Thread(target=_err, daemon=True)

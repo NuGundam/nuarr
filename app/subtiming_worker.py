@@ -848,8 +848,16 @@ def _word_times(src: str, a_ord: int, lang: str, t0: float) -> list:
     wav = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
     if len(wav) < 16000 * 10:
         return []
-    segs, _ = _WM["m"].transcribe(wav, word_timestamps=True, vad_filter=True, language=lang)
-    return [(w_, t0 + x.start) for sg in segs for x in (sg.words or []) for w_ in [_norm_word(x.word)] if w_]
+    # the check of a script-aligned track hears with the model it was aligned by
+    mdl = _load_big("large") if os.environ.get("NUARR_WORDS_BIG") else _WM["m"]
+    segs, _ = mdl.transcribe(wav, word_timestamps=True, vad_filter=True, language=lang)
+    # WHISPER STRETCHES THE FIRST WORD AFTER A PAUSE back to the end of the
+    # word before ("wasn't" 1637.56-1639.80, said at about 1639.3): a word
+    # longer than 0.6 s is taken to start half a second before it ends. Read
+    # as it came, it made lines in step look a second or two late - the
+    # source of most "uneven" verdicts on 9-1-1 S01E04 (2026-11-28).
+    return [(w_, t0 + (x.start if x.end - x.start <= 0.6 else x.end - 0.5))
+            for sg in segs for x in (sg.words or []) for w_ in [_norm_word(x.word)] if w_]
 
 
 def retime_words(src: str, dur: float, ord_: int, a_ord: int, lang: str) -> tuple:
@@ -983,6 +991,72 @@ def retime_words(src: str, dur: float, ord_: int, a_ord: int, lang: str) -> tupl
 
 
 _HEARD: dict = {}
+_BIG = {"m": None, "name": "", "dev": ""}
+
+
+def _load_big(want: str):
+    """Whisper large-v3 on the card for the script alignment; small on the
+    card, then small on the CPU, when it cannot have that."""
+    if _BIG["m"] is not None:
+        return _BIG["m"]
+    from faster_whisper import WhisperModel
+    import glob as _glob
+    import site as _site
+    _dirs = [d for sp in _site.getsitepackages() for d in _glob.glob(os.path.join(sp, "nvidia", "*", "bin"))]
+    if _dirs:
+        os.environ["PATH"] = os.pathsep.join(_dirs) + os.pathsep + os.environ.get("PATH", "")
+        for d in _dirs:
+            try:
+                os.add_dll_directory(d)
+            except (OSError, AttributeError):
+                pass
+    tries = ([("large-v3", "cuda", "float16")] if want == "large" else []) + \
+        [("small", "cuda", "float16"), ("small", "cpu", "int8")]
+    for name, dev, ct in tries:
+        try:
+            kw = {"cpu_threads": 4} if dev == "cpu" else {}
+            m = WhisperModel(name, device=dev, compute_type=ct, download_root=WORD_MODEL_DIR,
+                             local_files_only=True, **kw)
+            list(m.transcribe(np.zeros(16000, np.float32), language="en")[0])
+            _BIG.update(m=m, name=name, dev=dev)
+            return m
+        except Exception:                                        # noqa: BLE001
+            continue
+    raise RuntimeError("no Whisper model could be loaded")
+
+
+def hear_all(src: str, dur: float, a_ord: int, lang: str, want: str = "large") -> list:
+    """[(word, start, end)] for the whole of one audio track, ten minutes at a time."""
+    key = (src, a_ord, "big")
+    if key in _HEARD:
+        return _HEARD[key]
+    m = _load_big(want)
+    ff = _ff()[0]
+    step = 600.0
+    n = int(dur // step) + 1
+    out = []
+    for i in range(n):
+        print(f"PROG {i}/{n} method 3 · hearing every word ({_BIG['name']})", file=sys.stderr, flush=True)
+        t0 = i * step
+        raw = subprocess.run([ff, "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{step:.0f}", "-i", src, "-map",
+                              f"0:a:{a_ord}", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                             capture_output=True, timeout=600, creationflags=NO_WINDOW).stdout
+        wav = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+        if len(wav) < 16000 * 2:
+            continue
+        segs, _ = m.transcribe(wav, word_timestamps=True, vad_filter=True, language=lang,
+                               condition_on_previous_text=False)
+        from .subalign import norm
+        for sg in segs:
+            for x in (sg.words or []):
+                w_ = norm(x.word)
+                if w_:
+                    out.append((w_, t0 + x.start, t0 + x.end))
+    out.sort(key=lambda x: x[1])
+    _HEARD[key] = out
+    return out
+
+
 RETIME_REACH = 8.0            # a line is looked for this far either side of where it stands
 RETIME_MIN = 0.45             # a line nearer its words than this is not touched
 
@@ -1079,6 +1153,7 @@ def main() -> int:
     ap.add_argument("--tracks", default="", help="subtitle ordinals to measure (default: every text track)")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--retime-out", default="", help="write each named track, retimed line by line onto its words, here")
+    ap.add_argument("--small", action="store_true", help="the retime hears with Whisper small (no room for large-v3)")
     a = ap.parse_args()
     try:                       # the stage lines carry a middle dot; say them in UTF-8
         sys.stderr.reconfigure(encoding="utf-8")
@@ -1095,15 +1170,30 @@ def main() -> int:
         res = []
         a_ord = next((i for i, s_ in enumerate(auds) if (s_.get("disposition") or {}).get("default")), 0)
         a_lang = WORD_LANGS.get((((auds[a_ord].get("tags") or {}).get("language")) or "").lower()) if auds else None
+        # THE TRACK'S OWN TEXT ONTO EVERY HEARD WORD (subalign, 2026-11-28):
+        # the whole track against the whole transcript, Whisper large-v3 when
+        # the card has room (--small when it has not), styled tracks too.
+        from .subalign import realign
         for o in [int(x) for x in a.tracks.split(",") if x.strip().isdigit()]:
-            if not a_lang or (subs[o].get("codec_name") or "") not in ("subrip", "srt"):
-                res.append({"ord": o, "ok": False, "why": "not a SubRip track in a language the words can be read in"})
+            cod = (subs[o].get("codec_name") or "") if o < len(subs) else ""
+            kind = "ass" if cod in ("ass", "ssa") else "srt" if cod in ("subrip", "srt") else ""
+            if not a_lang or not kind:
+                res.append({"ord": o, "ok": False, "why": "not a text track in a language the words can be read in"})
                 continue
-            txt, stt = retime_words(a.src, dur, o, a_ord, a_lang)
-            fp = os.path.join(a.retime_out, f"retimed.{o}.srt")
+            try:
+                raw = subprocess.run([_ff()[0], "-v", "error", "-i", a.src, "-map", f"0:s:{o}", "-c:s", "copy",
+                                      "-f", kind, "-"], capture_output=True, timeout=300,
+                                     creationflags=NO_WINDOW).stdout.decode("utf-8", "replace")
+                heard = hear_all(a.src, dur, a_ord, a_lang, "small" if a.small else "large")
+                txt, stt = realign(raw, kind, heard)
+            except Exception as e:                               # noqa: BLE001
+                res.append({"ord": o, "ok": False, "why": f"{type(e).__name__}: {e}"[:200]})
+                continue
+            fp = os.path.join(a.retime_out, f"retimed.{o}.{kind}")
             with open(fp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(txt)
-            res.append({"ord": o, "ok": True, "file": fp, **stt})
+            res.append({"ord": o, "ok": True, "file": fp, "kind": kind, "device": _BIG["dev"],
+                        "model": _BIG["name"], **stt})
         print(json.dumps({"ok": True, "duration": dur, "tracks": res}))
         return 0
     if not auds or dur < 300:
@@ -1255,7 +1345,7 @@ def main() -> int:
         # when the rebuilt track reads in step against the words.
         for t in todo:
             lg = WORD_LANGS.get((t.get("lang") or "").lower())
-            if (t.get("verdict") in ("uneven", "messy") and t.get("codec") in ("subrip", "srt") and lg
+            if (t.get("verdict") in ("uneven", "messy") and t.get("codec") in ("subrip", "srt", "ass", "ssa") and lg
                     and lg == WORD_LANGS.get((t.get("audio_lang") or "").lower()) and os.path.isdir(WORD_MODEL_DIR)):
                 t["retime_ok"] = True
     print(json.dumps({"ok": True, "duration": dur, "speech_min": round(float(sp.sum()) * STEP / 60, 1),

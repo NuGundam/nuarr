@@ -1340,7 +1340,10 @@ class Worker:
                         "why": "container copy with the track's timestamps moved - nothing decoded"}
             if "rewriting the cue" in st:
                 return {"tool": "nuarr", "hw": "CPU", "why": "rewriting each line's times"}
-            if "method 2" in st or "method 3" in st or "word check" in st or "hearing" in st:
+            if "method 3" in st:
+                return {"tool": "Whisper large-v3 + subalign", "hw": "GPU · small on the CPU if the card is full",
+                        "why": "hearing every word, then laying the track's own lines onto them"}
+            if "method 2" in st or "word check" in st or "hearing" in st:
                 return {"tool": "Whisper small", "hw": "GPU \u00b7 CPU if the card is full",
                         "why": "hearing the words and when each is said, to compare with the lines"}
             return {"tool": "Silero VAD + ffmpeg", "hw": "CPU",
