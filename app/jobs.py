@@ -790,6 +790,27 @@ def _human_bytes(n) -> str:
     return f"{int(n)} B"
 
 
+# WHAT EACH STEP RUNS ON - the Subtitle maker's, by the step names its card
+# shows (submake.STEPS_MAKE / STEPS_DUB and "add the file's signs").
+_STEP_USES = {"submake": {
+    "prepare": {"tool": "ffmpeg", "hw": "CPU"},
+    "listen": {"tool": "Whisper large-v3", "hw": "GPU"},
+    "add the file's signs": {"tool": "mkvextract", "hw": "disk"},
+    "read the picture": {"tool": "PaddleOCR", "hw": "GPU"},
+    "translate": {"tool": "Qwen2.5-7B", "hw": "LLM \u00b7 GPU"},
+    "write": {"tool": "nuarr", "hw": "CPU"},
+    "put inside the file": {"tool": "mkvmerge", "hw": "disk"},
+}}
+
+
+def _submake_step(stage: str) -> str:
+    try:
+        from . import submake
+        return submake._step_of(stage)
+    except Exception:                                            # noqa: BLE001
+        return ""
+
+
 @dataclass
 class Worker:
     job: Job
@@ -1305,7 +1326,53 @@ class Worker:
                            "not matter, only that they decode. On the "
                            "processor on purpose: a graphics decoder glides "
                            "past the kind of damage this is hunting for"}
+        # THE KINDS THAT CAME LATER AND SAID NOTHING. Subtitle timing, the
+        # Subtitle maker, the second opinion and the judge all fell through to
+        # the empty answer below, so their cards had no tool and no hardware
+        # on them at all.
+        if kind == "subtiming":
+            if "putting it back" in st:
+                return {"tool": "mkvmerge --sync", "hw": "disk",
+                        "why": "container copy with the track's timestamps moved - nothing decoded"}
+            if "rewriting the cue" in st:
+                return {"tool": "nuarr", "hw": "CPU", "why": "rewriting each line's times"}
+            if "method 2" in st or "method 3" in st or "word check" in st or "hearing" in st:
+                return {"tool": "Whisper small", "hw": "GPU \u00b7 CPU if the card is full",
+                        "why": "hearing the words and when each is said, to compare with the lines"}
+            return {"tool": "Silero VAD + ffmpeg", "hw": "CPU",
+                    "why": "finding where speech is in the audio and lining the track up against it"}
+        if kind == "submake":
+            u = _STEP_USES["submake"].get(_submake_step(st)) or {}
+            return {"tool": u.get("tool", ""), "hw": u.get("hw", ""), "why": self.stage or ""}
+        if kind == "verify":
+            return {"tool": "Whisper + Qwen2.5-7B", "hw": "GPU \u00b7 LLM",
+                    "why": "Whisper listens where the lines are; the model's vote is counted with the readers'"}
+        if kind == "qwen":
+            return {"tool": "Qwen2.5-7B", "hw": "LLM \u00b7 GPU", "why": "judging the lines read off the picture"}
         return {"tool": "", "hw": "", "why": st}
+
+    def step_uses(self) -> dict:
+        """{step name: {tool, hw}} for the card's step line - what each step
+        of this job runs on, the ones already done and the ones to come."""
+        kind = getattr(self.job, "kind", "") or ""
+        if kind == "submake":
+            return dict(_STEP_USES["submake"])
+        if kind == "transcode":
+            p = self.job.plan
+            fam = ((getattr(p, "venc", None) or {}).get("family") or "").lower()
+            enc_hw = {"nvenc": "GPU \u00b7 NVENC", "qsv": "GPU \u00b7 QuickSync", "amf": "GPU \u00b7 AMF",
+                      "vaapi": "GPU \u00b7 VA-API", "x264": "CPU \u00b7 x264", "x265": "CPU \u00b7 x265",
+                      "cpu": "CPU"}.get(fam, "GPU" if fam else "GPU")
+            return {
+                "probe": {"tool": "ffprobe", "hw": "disk"},
+                "prepare": {"tool": "nuarr", "hw": "CPU"},
+                "find quality": {"tool": "ffmpeg + VMAF", "hw": enc_hw.split(" ")[0] + " + CPU"},
+                "encode": {"tool": "ffmpeg", "hw": enc_hw},
+                "copy": {"tool": "ffmpeg / mkvmerge", "hw": "disk"},
+                "move into the library": {"tool": "file copy", "hw": "disk"},
+                "update Sonarr/Radarr": {"tool": "Sonarr/Radarr", "hw": "network"},
+            }
+        return {}
 
     def as_dict(self) -> dict:
         el = time.time() - self.started_at
@@ -1363,6 +1430,7 @@ class Worker:
             # THE JOB'S OWN LIST OF STEPS and where it is in it, for the card's
             # step line - set by the kinds that know their steps (submake).
             "steps": list(getattr(self, "steps", None) or []),
+            "step_uses": self.step_uses(),
             "step": int(getattr(self, "step", -1)),
             "stage_note": getattr(self, "stage_note", "") or "",
             "out_bytes": self.out_bytes,

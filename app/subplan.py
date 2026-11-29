@@ -482,6 +482,24 @@ def plan(f: dict, ctx: dict | None = None) -> dict:
                 # the duplicate question is asked of the file that results,
                 # not of this one.
                 continue
+            # A TRACK NUARR MADE NEVER BEATS ONE THE RELEASE SHIPPED. The rule
+            # below keeps the copy with the most lines, and a Whisper track
+            # splits speech into more, shorter lines than a person's subtitle
+            # does: The Blacklist S05E05 had the release's own English (626
+            # lines) beside "English (nuarr)" (716), and the release's track
+            # was the one removed. The made track is the stand-in for a file
+            # with nothing; beside the real thing it is the duplicate.
+            made = [t for t in ts if "(nuarr)" in str(t.get("title") or "").lower()]
+            if made and len(made) < len(ts):
+                for t in made:
+                    steps.append({"do": "dropdup", "ord": t["ord"],
+                                  "lang": lang, "cls": cls, "lines": _lines(t),
+                                  "why": f"nuarr made this {cls} {lang} track; the "
+                                         f"release's own is in the file, so it stays "
+                                         f"and the made one goes"})
+                ts = [t for t in ts if t not in made]
+                if len(ts) < 2:
+                    continue
             # MEASURED, NOT MERELY STATED. NUMBER_OF_FRAMES in the header is
             # a good hint and a bad witness: on a remuxed file it can be left
             # over from the container it came from, and two tracks can carry

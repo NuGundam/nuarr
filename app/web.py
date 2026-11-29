@@ -11504,6 +11504,23 @@ async def api_submake_remove_unneeded():
     return {"ok": True}
 
 
+@app.post("/api/submake/refetch-lost")
+async def api_submake_refetch_lost(ids: str = ""):
+    """Fetch again the files whose release subtitles the duplicate cleanup removed."""
+    from . import subunmake
+    want = [int(x) for x in ids.split(",") if x.strip().isdigit()]
+    if not want or subunmake.REFETCH["running"]:
+        return {"ok": False, "why": "nothing asked for, or already running"}
+    asyncio.create_task(subunmake.refetch_many(want))
+    return {"ok": True, "n": len(want)}
+
+
+@app.get("/api/submake/refetch-lost")
+def api_submake_refetch_lost_status():
+    from . import subunmake
+    return dict(subunmake.REFETCH)
+
+
 @app.get("/api/submake/remove-unneeded")
 def api_submake_remove_unneeded_status():
     from . import subunmake
@@ -18352,6 +18369,13 @@ html.mobile:not(.wide) .gquick{margin-left:0;flex-wrap:wrap;width:100%}
 .stepline{display:flex;flex-wrap:wrap;align-items:center;gap:4px 5px;font-size:11.5px;margin-top:7px}
 .stepline .stp{padding:1px 9px;border:1px solid var(--line);border-radius:10px;color:var(--dim);white-space:nowrap}
 .stepline .stp.done{color:var(--dim)}
+.stepline .stphw{font-style:normal;font-weight:600;font-size:9.5px;letter-spacing:.3px;margin-left:6px;
+  padding:0 5px;border-radius:7px;border:1px solid currentColor;vertical-align:1px;white-space:nowrap}
+.stepline .stphw.hw-gpu{color:#7fd18c}
+.stepline .stphw.hw-cpu{color:#e8a33d}
+.stepline .stphw.hw-llm{color:#b48bf2}
+.stepline .stphw.hw-io{color:#8b95a5}
+.stepline .stp:not(.now) .stphw{opacity:.75}
 .stepline .stp.done b{color:var(--ok);font-weight:400;margin-right:4px}
 .stepline .stp.now{color:var(--fg,#c9d1d9);border-color:var(--c);font-weight:600;
   background:color-mix(in srgb,var(--c) 10%,transparent)}
@@ -28287,7 +28311,7 @@ function aftLine(w, a){
   const last=cs.names.length-1;
   const pending=!a || a.state==='asking', bad=!!a && a.state==='failed';
   return '<div class="stepline">'+cs.names.map((n,i)=>{
-    if(i<last) return `<span class="stp done"><b>\u2713</b>${esc(n)}</span>`;
+    if(i<last) return `<span class="stp done"><b>\u2713</b>${esc(n)}${hwTag((w.step_uses||{})[n])}</span>`;
     const note=`<span class="stpnote">${esc(a ? a.note : 'handing over')}</span>`;
     if(pending||bad) return `<span class="stp now${bad?' held':''}">${esc(n)}${note}</span>`;
     return `<span class="stp done aftok"><b>\u2713</b>${esc(n)}${note}</span>`;
@@ -28759,8 +28783,8 @@ function paintRunning(j){
   // holding the card everybody else is waiting for.
   function doingChip(w){
     const d=w.doing||{}; if(!d.tool && !d.hw) return '';
-    const gpu=/gpu/i.test(d.hw||''), cpu=/^cpu/i.test(d.hw||'');
-    const hc = gpu?'#7fd18c' : cpu?'#e8a33d' : 'var(--dim)';
+    const llm=/llm/i.test(d.hw||''), gpu=/gpu/i.test(d.hw||''), cpu=/^cpu/i.test(d.hw||'');
+    const hc = llm?'#b48bf2' : gpu?'#7fd18c' : cpu?'#e8a33d' : 'var(--dim)';
     return `<div class="doing" style="display:flex;gap:6px;align-items:center;
          font-size:10.5px;margin:2px 0 3px" title="${esc(d.why||'')}">
       ${d.tool?`<span class="capsc" style="border-color:#3b4a5e;color:#c2ccd6">${esc(d.tool)}</span>`:''}
@@ -29066,6 +29090,17 @@ function cardSteps(w){
     : -1;
   return at<0 ? null : {names, at};
 }
+// WHAT A STEP RUNS ON, as one short word and a colour: GPU green, CPU amber,
+// LLM violet, disk and network dim. A step that uses two says both.
+function hwTag(u, full){
+  if(!u || !u.hw) return '';
+  const h=u.hw, llm=/llm/i.test(h), gpu=/gpu/i.test(h), cpu=/cpu/i.test(h);
+  const word = llm ? 'LLM' : (gpu&&cpu) ? 'GPU+CPU' : gpu ? 'GPU' : cpu ? 'CPU'
+             : /network/i.test(h) ? 'net' : /disk/i.test(h) ? 'disk' : h;
+  const cls = llm ? 'hw-llm' : gpu ? 'hw-gpu' : cpu ? 'hw-cpu' : 'hw-io';
+  const tip = (u.tool ? u.tool+' on ' : '') + h;
+  return `<i class="stphw ${cls}" title="${esc(tip)}">${esc(full ? ((u.tool?u.tool+' \u00b7 ':'')+h) : word)}</i>`;
+}
 function stepLine(w){
   if(w.background) return '';
   const cs = cardSteps(w);
@@ -29074,16 +29109,17 @@ function stepLine(w){
   const t = w.stage_s ? ` \u00b7 ${hms(w.stage_s)}` : '';
   if(!cs){
     if(!stage || w.eta_s==null) return '';         // the stats line already says it
-    return `<div class="stepline"><span class="stp now${held?' held':''}">${esc(stage)}<span class="stpnote">${
+    return `<div class="stepline"><span class="stp now${held?' held':''}">${esc(stage)}${hwTag(w.doing, true)}<span class="stpnote">${
       esc(w.stage_note||'')}${t}</span></span></div>`;
   }
+  const su = w.step_uses || {};
   return `<div class="stepline">` + cs.names.map((n,i)=>{
-    if(i<cs.at) return `<span class="stp done"><b>\u2713</b>${esc(n)}</span>`;
-    if(i>cs.at) return `<span class="stp">${esc(n)}</span>`;
+    if(i<cs.at) return `<span class="stp done"><b>\u2713</b>${esc(n)}${hwTag(su[n])}</span>`;
+    if(i>cs.at) return `<span class="stp">${esc(n)}${hwTag(su[n])}</span>`;
     // the step it is on: its name, then what exactly, then for how long
     const detail = [stage && stage.toLowerCase()!==n.toLowerCase() ? stage : '', w.stage_note||'']
       .filter(Boolean).join(' \u00b7 ');
-    return `<span class="stp now${held?' held':''}">${esc(n)}<span class="stpnote">${esc(detail)}${t}</span></span>`;
+    return `<span class="stp now${held?' held':''}">${esc(n)}${hwTag(su[n], true)}<span class="stpnote">${esc(detail)}${t}</span></span>`;
   }).join('<span class="stpsep">\u203a</span>') + `</div>`;
 }
 function wkStatsHtml(w, pct, indet){

@@ -186,3 +186,98 @@ def status() -> dict:
         except Exception:                                        # noqa: BLE001
             pass
     return d
+
+
+# ------------------------------------------------- the release, fetched again --
+# A FILE THAT LOST ITS RELEASE TRACK. The duplicate rule kept nuarr's made
+# track over the release's own (see subplan) and the original bytes are gone -
+# safe_replace does not keep the file it replaces. The only way back to the
+# release's subtitles is the release.
+#
+# NOT refetch.run: that blocklists the grab and bans the release, which is
+# right for a bad file and exactly wrong here - the release was fine, nuarr
+# damaged its copy, and the same release is the one wanted back. This deletes
+# the arr's file (into the arr's recycle bin - refused if it has none, so the
+# file can always be put back) and searches for that one episode or film.
+REFETCH: dict = {"running": False, "done": 0, "total": 0, "last": []}
+KV_REFETCH = "subunmake.refetch"
+
+
+async def refetch_one(file_id: int) -> dict:
+    from . import refetch, submake
+    from .arr import shared_client
+    row = refetch._file_row(int(file_id))
+    if not row or (row.get("state") or "") in ("deleted", "duplicate"):
+        return {"ok": False, "why": "no such file, or already gone"}
+    label = submake.display_label(row["title"], row["season"], row["episode"], row["path"])
+    out = {"file_id": int(file_id), "label": label}
+    if not os.path.exists(row["path"]):
+        return {**out, "ok": False, "why": "the file is not on disk"}
+    fr = submake._row(int(file_id)) or {}
+    other = await asyncio.to_thread(submake.english_inside, row["path"], float(fr.get("duration") or 0) / 60.0)
+    if other:
+        return {**out, "ok": False, "why": f"it has the release's English track now ({other}) - left alone"}
+    cfg = refetch._arr_for(row.get("library") or "")
+    if not cfg or not row.get("arr_file_id") or not row.get("arr_parent_id"):
+        return {**out, "ok": False, "why": "no arr record for this file"}
+    try:
+        from . import jobs as _jobs
+        who = _jobs.busy_with(int(file_id))
+    except Exception:                                            # noqa: BLE001
+        who = ""
+    if who:
+        return {**out, "ok": False, "why": f"busy: {who}"}
+    c = shared_client(cfg)
+    pid, afid = int(row["arr_parent_id"]), int(row["arr_file_id"])
+    try:
+        bin_ = str((await c._get("/config/mediamanagement")).get("recycleBin") or "")
+        if not bin_:
+            return {**out, "ok": False, "why": f"{cfg.name} has no recycle bin set - the file could not be put back"}
+        eps = None
+        if cfg.kind == "sonarr":
+            eps = [e["id"] for e in await c._get("/episode", seriesId=pid) if e.get("episodeFileId") == afid]
+            if not eps:
+                return {**out, "ok": False, "why": f"{cfg.name} has no episode on this file record"}
+        await c.delete_file(afid)
+        await c.search_for(pid, eps)
+    except Exception as e:                                       # noqa: BLE001
+        return {**out, "ok": False, "why": f"{type(e).__name__}: {e}"[:200]}
+    story = (f"fetched again: nuarr's duplicate cleanup removed the release's own English subtitles; "
+             f"the file went to {cfg.name}'s recycle bin and {cfg.name} was asked to search")
+    now = time.time()
+    with cursor() as cur:
+        cur.execute("UPDATE files SET state='deleted', state_reason=?, updated_at=? WHERE id=?",
+                    (story[:300], now, int(file_id)))
+        cur.execute("INSERT INTO history(file_id,event,detail,at) VALUES(?,?,?,?)",
+                    (int(file_id), "deleted", story[:600], now))
+    try:
+        from . import plexqueue
+        plexqueue.enqueue(int(file_id), row.get("path") or "", why="the file is being fetched again")
+    except Exception:                                            # noqa: BLE001
+        pass
+    joblog.log(f"REFETCH {label}: {story}", "warn")
+    return {**out, "ok": True, "why": f"in {cfg.name}'s recycle bin; search asked",
+            "arr": cfg.name, "parent": pid, "episodes": eps or []}
+
+
+async def refetch_many(ids: list) -> dict:
+    if REFETCH["running"]:
+        return {"ok": False, "why": "already running"}
+    REFETCH.update(running=True, done=0, total=len(ids), last=[])
+    try:
+        for fid in ids:
+            try:
+                r = await refetch_one(int(fid))
+            except Exception as e:                               # noqa: BLE001
+                r = {"file_id": int(fid), "ok": False, "why": f"{type(e).__name__}: {e}"[:200]}
+            r["at"] = time.time()
+            REFETCH["last"].append(r)
+            REFETCH["done"] += 1
+            await asyncio.sleep(20 if r.get("ok") else 1)      # easy on the indexers
+    finally:
+        REFETCH["running"] = False
+        try:
+            kv_set(KV_REFETCH, json.dumps(REFETCH["last"][-200:]))
+        except Exception:                                        # noqa: BLE001
+            pass
+    return {"ok": True}
