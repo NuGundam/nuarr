@@ -318,10 +318,23 @@ def serve(engine: str, lang: str, device: str) -> None:
             # hardsub reader asks for a handful of frames per file, and each
             # answer carries whether the vision model gave it.
             vl.asked = 0
+            _f0 = vl.failed
             texts, by_vl = _with_vl(qwenvl, vl, read, pic, texts)
+            # THE VISION MODEL'S "NONE" IS AN ANSWER (2026-11-30). It was
+            # treated as no answer: the engine's doubted scrap was kept, and
+            # an empty read went on to Tesseract, which is where "het, paes,
+            # toe" on a raw Texhnolyze came from. Asked, not failed, and it
+            # said there is no text: there is no text. Measured on 192
+            # frames of 16 files confirmed burned-in by hand: 29 reads
+            # dropped this way, every one a scrap ("1", "V", "2 2 1"), not
+            # one holding a word.
+            vl_none = (not by_vl) and vl.asked == 1 and vl.failed == _f0
+            if vl_none:
+                texts = []
             print(json.dumps({"ok": True, "text": "\n".join(
-                t.strip() for t in texts if t and t.strip()), "vl": by_vl,
-                "vl_secs": round(vl.secs, 2) if by_vl else 0}), flush=True)
+                t.strip() for t in texts if t and t.strip()), "vl": by_vl or vl_none,
+                "vl_none": vl_none,
+                "vl_secs": round(vl.secs, 2) if (by_vl or vl_none) else 0}), flush=True)
             vl.secs = 0.0
         except Exception as e:                           # noqa: BLE001
             print(json.dumps({"ok": False, "why": str(e)[:160]}), flush=True)

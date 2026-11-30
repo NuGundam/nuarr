@@ -694,6 +694,7 @@ def _caption_line(text: str) -> bool:
 # would pay the load twenty-five times over the work. One process, opened on
 # the first frame of a pass and closed when the reader goes quiet.
 _OCR = {"proc": None, "engine": "", "device": "", "at": 0.0}
+_VLN = threading.local()         # did the vision model answer "no text" on this thread's last read
 _OCR_LOCK = threading.Lock()
 # Closed after this long unused, so the GPU goes back to Whisper and the
 # encoders between passes. The same bargain audiolang.unload makes.
@@ -842,6 +843,7 @@ def _read_served(engine: str, img: str) -> str:
             if not line:
                 raise RuntimeError("worker closed")
             d = json.loads(line)
+            _VLN.none = bool(d.get("ok") and d.get("vl_none"))
             if d.get("ok") and d.get("vl"):
                 try:
                     from . import qwenvl
@@ -892,10 +894,13 @@ def _read_text(path: str, t: float, band: str) -> str:
             # the raw colour crop, so the threshold above is kept - it is what
             # the brightness numbers are counted from and changing it would
             # make them mean something different.
+            _VLN.none = False
             got = _read_served(engine, tmp)
             if got:
                 return got.strip()
-            if not exe:
+            if not exe or getattr(_VLN, "none", False):
+                # the vision model looked at this band and said there is no
+                # text in it: that is the answer, not a reason to ask Tesseract
                 return ""
             # Paddle could not answer and Tesseract is here: read it rather
             # than record a blank, which this module treats as a fact.
