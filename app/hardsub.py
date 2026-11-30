@@ -2001,7 +2001,45 @@ def verdict_for(row) -> dict:
         d["auto"] = "ask"
         d["auto_why"] = (f"{s}% sits between {dismiss_at()}% and {mark_at()}%, "
                          f"so this one is yours to call")
+        noise = _noise_read(row, state)
+        if noise:
+            d["auto"] = "dismiss"
+            d["auto_why"] = noise
     return d
+
+
+# OCR NOISE IS NOT A QUESTION (2026-11-30, Erik on five Texhnolyze episodes
+# asked about at 77-83%: "these are very much 100% raw with no subs and
+# nothing burned in"). The word-shape term gave "het, paes, toe" - three
+# words read off 1 frame of 24 - the full 60 points, and anime's prior took
+# it to 77%. Measured on every picture answered by hand: of 700 called
+# dialogue or hybrid, not one read without a function word AND without a
+# single confirmed word while carrying text in 8 or fewer frames of 24. So a
+# read like that, landing in the band, is dismissed instead of asked. Only in
+# the band: a score past the mark line is left to the rules that put it there.
+NOISE_MAX_LOW = 8
+
+
+def _noise_read(row, state: str) -> str:
+    try:
+        if state in (DIALOGUE, HYBRID, SIGNS):
+            return ""
+        words = {w.strip().lower() for w in
+                 str((row["words"] if "words" in row.keys() else "") or "").split(",") if w.strip()}
+        lows = int(row["low_hits"] or 0)
+        samples = int(row["samples"] or 0)
+    except Exception:                                            # noqa: BLE001
+        return ""
+    if not words or not samples or lows > NOISE_MAX_LOW:
+        return ""
+    if _FUNCTION & words:
+        return ""
+    if {w for w in words if len(w) >= 4} & good_words():
+        return ""
+    return (f"OCR noise, not subtitles: text low in the picture in only {lows} of {samples} frames, "
+            f"and of the {len(words)} word{'s' if len(words) != 1 else ''} read ({', '.join(sorted(words)[:5])}) "
+            f"none is a function word or a word confirmed before - no picture answered as dialogue "
+            f"by hand has ever looked like that")
 
 
 def ignored_ids() -> set:

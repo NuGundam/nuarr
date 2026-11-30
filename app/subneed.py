@@ -1411,8 +1411,7 @@ def verdict(file_id: int, lang: str, cur, facts=None,
         pass
 
     # ---- NOTHING ANYWHERE, AND NOBODY CAN FOLLOW IT -----------------------
-    pic = (f"the picture reader scores the frames at {score}%, under its "
-           f"own throw-away line" if call == "dismiss" else
+    pic = (_pic_dismissed(score) if call == "dismiss" else
            "nothing readable in the picture")
     if mine:
         # Every track here has a rate by now - the unread ones were sent to
@@ -1743,6 +1742,20 @@ RAW_VOID = {
 }
 
 
+def _pic_dismissed(score: int) -> str:
+    """A dismissed picture in words. A score in the band dismissed anyway is
+    the OCR-noise rule (hardsub._noise_read), and "77%, under its throw-away
+    line" read as a contradiction."""
+    try:
+        from . import hardsub as _hs
+        if score > _hs.dismiss_at():
+            return ("the picture reader found only OCR noise - a few scraps of "
+                    "letters in a handful of frames, no words")
+    except Exception:                                            # noqa: BLE001
+        pass
+    return f"the picture reader scores the frames at {score}%, under its own throw-away line"
+
+
 def raw_score(file_id: int, lang: str, cur, facts=None, pic=None,
               path: str = "", minutes: float = 0.0) -> dict:
     """How sure is this file a raw, 0-100, and the sentence explaining it.
@@ -1875,7 +1888,7 @@ def raw_score(file_id: int, lang: str, cur, facts=None, pic=None,
         elif call == "dismiss":
             terms.append("pic_low")
             pts += RAW_POINTS["pic_low"]
-            why.append(f"the picture scores {score}%, under its throw-away line")
+            why.append(_pic_dismissed(score).replace("the picture reader scores the frames", "the picture scores"))
         elif call == "ask":
             terms.append("pic_band")
             pts *= RAW_VOID["pic_band"]
