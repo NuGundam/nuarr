@@ -82,14 +82,61 @@ def clear() -> str:
         return was
 
 
+# WHOEVER KEEPS BEING REFUSED IS OWED A TURN (2026-11-30). A queue job refused
+# the lane backs off for up to ten minutes; the Subtitle maker gives the lane
+# up for a few seconds between files and takes it again. A Qwen judge job for
+# Texhnolyze S01E20 asked for nineteen hours and never landed in one of those
+# gaps - and held the file's own subtitle make behind it. So refusals are
+# remembered by name: one that has asked OWED_ASKS times over OWED_AFTER_S,
+# and asked again within OWED_SEEN_S (it is still retrying - a button pressed
+# once is not), gets the next free lane, and anybody else is told so.
+OWED_ASKS, OWED_AFTER_S, OWED_SEEN_S = 3, 600.0, 660.0
+_waiters: dict = {}
+
+
+def _owed(asker: str) -> str:
+    now = time.time()
+    best, since = "", now
+    for name, w in list(_waiters.items()):
+        if now - w["seen"] > OWED_SEEN_S:
+            _waiters.pop(name, None)
+            continue
+        if name != asker and w["n"] >= OWED_ASKS and now - w["since"] >= OWED_AFTER_S and w["since"] < since:
+            best, since = name, w["since"]
+    return best
+
+
+def _refused(what: str) -> None:
+    now = time.time()
+    w = _waiters.get(what)
+    if w is None:
+        _waiters[what] = {"since": now, "seen": now, "n": 1}
+    else:
+        w["seen"] = now
+        w["n"] += 1
+
+
+def waiters() -> dict:
+    """Who is waiting for the lane, for a page or a log."""
+    with _lock:
+        now = time.time()
+        return {k: {"for_s": round(now - v["since"]), "asks": v["n"]} for k, v in _waiters.items()}
+
+
 def claim(what: str, ttl: float = 0.0) -> tuple[bool, str]:
     """Take the lane for `what`. -> (got_it, who_has_it_otherwise)."""
     with _lock:
         if _holder["what"] and not _expired():
+            _refused(what)
             return False, _holder["what"]
+        owed = _owed(what)
+        if owed:
+            _refused(what)
+            return False, f"{owed} (owed the next turn - it has waited {int((time.time() - _waiters[owed]['since']) / 60)} min)"
         if not ttl:
             ttl = TEST_TTL_S if "test" in what.lower() else STALE_S
         _holder.update(what=what, since=time.time(), ttl=ttl)
+        _waiters.pop(what, None)
         return True, ""
 
 
