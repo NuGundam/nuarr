@@ -457,6 +457,25 @@ async def run(file_id: int, delete_file: bool = True,
                 and e.response is not None
                 and 500 <= e.response.status_code < 600)
 
+    # THIS EPISODE AND NO OTHER (2026-11-30). Read before the delete, which
+    # clears the episodes' link to the file. Texhnolyze S01E01 and E03 came
+    # from one season pack: markFailed on that grab failed all 22 episodes,
+    # Sonarr searched every one and grabbed a 720p DVD rip for 19 that were
+    # fine. A replace now searches only the episodes this file holds.
+    ep_ids: list[int] = []
+    if cfg.kind == "sonarr" and row.get("arr_parent_id"):
+        try:
+            nums = {int(x) for x in re.findall(r"\d+", str(row.get("episode") or ""))}
+            eps = await client._get("/episode", seriesId=int(row["arr_parent_id"]))
+            ep_ids = [int(e["id"]) for e in (eps or [])
+                      if row.get("arr_file_id") and int(e.get("episodeFileId") or 0) == int(row["arr_file_id"])]
+            if not ep_ids and row.get("season") is not None and nums:
+                ep_ids = [int(e["id"]) for e in (eps or [])
+                          if int(e.get("seasonNumber") or -1) == int(row["season"])
+                          and int(e.get("episodeNumber") or -1) in nums]
+        except Exception as e:                                   # noqa: BLE001
+            joblog.log(f"refetch: episode ids: {type(e).__name__}: {e}", "debug")
+
     try:
         # ONE: THE FILE. Removes it from disk and from the arr's database, so
         # the episode has nothing for a replacement to be measured against.
@@ -512,7 +531,13 @@ async def run(file_id: int, delete_file: bool = True,
         # second request - the arr's search is aimed at the right episode,
         # while search_for() with no episode ids is a whole-series sweep.
         searched = False
-        if p.get("grab_id"):
+        if p.get("grab_id") and p.get("season_pack"):
+            # A PACK IS NOT FAILED FOR ONE EPISODE: markFailed would fail
+            # every episode it holds and send the arr searching for all of
+            # them. Prowlarr above was told to skip this release by name.
+            did.append(f"left the season pack {p.get('release')!r} off the "
+                       f"blocklist - the other episodes from it are kept")
+        elif p.get("grab_id"):
             try:
                 await client.mark_failed(int(p["grab_id"]))
                 did.append(f"blocklisted {p.get('release')!r} and asked "
@@ -527,8 +552,14 @@ async def run(file_id: int, delete_file: bool = True,
         # THREE: THE SEARCH, when nothing above asked for one. Either there
         # was no grab to blocklist, or the grab had aged out of history.
         if not searched:
-            await client.search_for(int(row["arr_parent_id"]))
-            did.append(f"asked {cfg.name} to search for a replacement")
+            if cfg.kind == "sonarr" and not ep_ids:
+                did.append(f"could not tell which episode this is in {cfg.name} - "
+                           f"no search asked for (a whole-series search would "
+                           f"re-fetch episodes that are fine)")
+            else:
+                await client.search_for(int(row["arr_parent_id"]), ep_ids or None)
+                did.append(f"asked {cfg.name} to search for this "
+                           + ("episode" if cfg.kind == "sonarr" else "film"))
     except Exception as e:
         return {"ok": False, "why": f"{type(e).__name__}: {e}", "did": did}
     # `explain` is why the FILE was rejected - classify()'s reading of its

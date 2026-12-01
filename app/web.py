@@ -14676,6 +14676,13 @@ def api_file_progress(file_id: int):
     return p
 
 
+@app.get("/api/backlog")
+async def api_backlog():
+    """What each system still has to do - for the library popover."""
+    from . import backlog
+    return await asyncio.to_thread(backlog.get)
+
+
 @app.get("/api/progress")
 def api_progress_summary():
     """Library-wide: how many files each stage has a current answer for."""
@@ -16873,6 +16880,16 @@ html.mobile:not(.wide) .selfuse .procbtn .subox{display:none}
 #libPop td.lb{width:120px;padding-left:12px}
 #libPop .subar{margin:0}
 #libPop .lnote{color:var(--dim);font-size:10.5px;line-height:1.4;margin-top:3px}
+#libPop .ph{color:#6fb0ff;letter-spacing:.04em}
+#libPop .cn{color:#79c0ff}
+#libPop .cs{color:#d2a8ff}
+#libPop .cp{color:#7ee787}
+#libPop .cl{color:#e3b341;font-weight:600}
+#libPop .ok{color:var(--ok)}
+#libPop .warn,#libPop .warn .cn{color:var(--warn)}
+#libPop .bad,#libPop .bad .cn{color:var(--bad)}
+#libPop .lnk{color:inherit;cursor:pointer;border-bottom:1px dotted rgba(139,149,165,.5)}
+#libPop .lnk:hover{color:#79c0ff}
 .procpop table{border-collapse:collapse;width:100%}
 .procpop td{padding:3px 0;white-space:nowrap}
 /* A PANEL THAT RESIZES WHILE YOU READ IT IS A PANEL YOU CANNOT READ.
@@ -19769,6 +19786,17 @@ function toggleLib(ev){
   if(ev) ev.stopPropagation();
   try{ closeSu(); closeProcs(); }catch(_){ }
   _libOpen=!_libOpen; paintLibBox();
+  if(_libOpen) loadLibLeft();
+}
+// LEFT TO DO, per system. Fetched only while the popover is open - the
+// gatherer reads a dozen systems' counts, which the page has no reason to
+// pay for every few seconds when nobody is looking.
+let _libLeft=null, _libLeftT=null;
+async function loadLibLeft(){
+  clearTimeout(_libLeftT);
+  if(!_libOpen) return;
+  try{ _libLeft=await (await fetch('/api/backlog')).json(); paintLibBox(); }catch(_){ }
+  _libLeftT=setTimeout(loadLibLeft, 30000);
 }
 function closeLib(){ if(_libOpen){ _libOpen=false; paintLibBox(); } }
 document.addEventListener('click', ()=>closeLib());
@@ -19793,39 +19821,61 @@ function paintLibBox(){
   pop.classList.toggle('open', _libOpen);
   if(!_libOpen || !_libLast) return;
   const s=_libLast, t=s.totals||{};
+  // COLOUR BY KIND OF FIGURE: counts blue, sizes violet, percentages
+  // green, so a row reads at a glance without parsing the units.
+  const N=x=>`<span class="cn">${fmt(x)}</span>`, S=b=>`<span class="cs">${gb(b)}</span>`;
   const row=(k,v,cls)=>`<tr><td class="${cls||''}">${k}</td><td class="v ${cls||''}">${v}</td></tr>`;
   const bar=(pct,col)=>`<div class="subar"><i style="width:${
       Math.max(0,Math.min(100,pct)).toFixed(1)}%;background:${col}"></i></div>`;
   const age=sec=>sec==null?'':` <span class="dim">· ${ago(Date.now()/1000-sec)}</span>`;
   const lnk=(txt,go,cls)=>`<span class="lnk ${cls||''}" onclick="event.stopPropagation();${go}">${txt}</span>`;
+  const pc=v=>`<span class="cp">${v}</span>`;
   let h='';
 
   // -- the library as it stands
   h+='<div class="ph">Library</div><table>';
-  h+=row('Files', fmt(t.n||0)+(t.from_arrs?` <span class="dim">(from the arrs; nuarr has walked ${fmt(t.scanned||0)})</span>`:''));
-  h+=row('Size', gb(t.bytes||0));
-  h+=row('Audio tracks', t.tracks_age_s!=null?fmt(t.audio_tracks||0):'<span class="dim">counting…</span>');
-  h+=row('Subtitle tracks', t.tracks_age_s!=null?fmt(t.sub_tracks||0):'<span class="dim">counting…</span>');
-  if(t.n) h+=row('Average file', gb((t.bytes||0)/t.n));
+  h+=row('Files', N(t.n||0)+(t.from_arrs?` <span class="dim">(from the arrs; nuarr has walked ${N(t.scanned||0)})</span>`:''));
+  h+=row('Size', S(t.bytes||0));
+  h+=row('Audio tracks', t.tracks_age_s!=null?N(t.audio_tracks||0):'<span class="dim">counting…</span>');
+  h+=row('Subtitle tracks', t.tracks_age_s!=null?N(t.sub_tracks||0):'<span class="dim">counting…</span>');
+  if(t.n) h+=row('Average file', S((t.bytes||0)/t.n));
   const st=(s.states||[]).filter(x=>x.state!=='deleted').sort((a,b)=>b.n-a.n);
   for(const x of st)
     h+=row(x.state==='done'?'Finished':x.state==='eligible'?'Still to look at':esc(x.state),
-           fmt(x.n)+` <span class="dim">· ${gb(x.bytes||0)}</span>`, x.state==='eligible'?'':'' );
-  if((s.held||{}).n) h+=row('Held', fmt(s.held.n), 'warn');
-  if((s.errors||{}).n) h+=row('Errors', fmt(s.errors.n), 'bad');
+           N(x.n)+` <span class="dim">· ${S(x.bytes||0)}</span>`, x.state==='eligible'?'':'' );
+  if((s.held||{}).n) h+=row('Held', N(s.held.n), 'warn');
+  if((s.errors||{}).n) h+=row('Errors', N(s.errors.n), 'bad');
   h+='</table>';
+
+  // -- what every system still has to do
+  const lr=(_libLeft||{}).rows||[];
+  if(lr.length){
+    const tot=lr.reduce((n,r)=>n+(r.n||0),0);
+    h+=`<div class="ph">Left to do <span class="dim" style="text-transform:none">· ${
+        tot?`<span class="cl">${fmt(tot)}</span> across ${lr.filter(r=>r.n).length} systems`:'<span class="ok">all caught up</span>'}</span></div><table>`;
+    for(const r of lr){
+      const v = r.n==null ? '<span class="dim">not counted yet</span>'
+              : r.n===0 ? '<span class="ok">✓ done</span>'
+              : `<span class="cl">${fmt(r.n)}</span> <span class="dim">${esc(r.unit||'files')}</span>`;
+      const k = r.goto ? lnk(esc(r.name), `location.href='${r.goto}'`) : esc(r.name);
+      h+=row(k, v);
+    }
+    h+='</table>';
+  } else if(_libOpen){
+    h+='<div class="ph">Left to do</div><div class="lnote">counting…</div>';
+  }
 
   // -- what nuarr's work has saved
   const sv=s.saved||{};
   if(sv.net>0){
     const pct=sv.before_b?sv.net/sv.before_b*100:0;
     h+='<div class="ph">Space saved</div><table>'
-      + row('Saved', `<b class="hdrsave">${gb(sv.net)}</b> <span class="dim">(${pct.toFixed(1)}%)</span>`)
-      + row('Finished jobs', fmt(sv.n||0))
-      + row('Sources were', gb(sv.before_b||0))
-      + row('Written', gb(sv.after_b||0))
-      + row('Off files that shrank', gb(sv.shrank||0))
-      + row('Back on files that grew', gb(sv.grew||0))
+      + row('Saved', `<b class="hdrsave">${S(sv.net)}</b> <span class="dim">(</span>${pc(pct.toFixed(1)+'%')}<span class="dim">)</span>`)
+      + row('Finished jobs', N(sv.n||0))
+      + row('Sources were', S(sv.before_b||0))
+      + row('Written', S(sv.after_b||0))
+      + row('Off files that shrank', S(sv.shrank||0))
+      + row('Back on files that grew', S(sv.grew||0))
       + '</table><div class="lnote">Work done, not the library as it stands: a file'
       + ' processed twice counts twice, and one deleted since still counts.</div>';
   }
@@ -19835,33 +19885,33 @@ function paintLibBox(){
   if(libs.length){
     const tot=libs.reduce((n,l)=>n+(l.bytes||0),0)||1;
     h+='<div class="ph">By library</div><table>'
-      + libs.map(l=>`<tr><td>${esc(l.library||'?')}</td><td class="v">${fmt(l.n||0)}</td>`
-        + `<td class="v">${gb(l.bytes||0)}</td><td class="lb">${bar((l.bytes||0)/tot*100,'var(--acc)')}</td></tr>`).join('')
+      + libs.map(l=>`<tr><td>${esc(l.library||'?')}</td><td class="v">${N(l.n||0)}</td>`
+        + `<td class="v">${S(l.bytes||0)}</td><td class="lb">${bar((l.bytes||0)/tot*100,'var(--acc)')}</td></tr>`).join('')
       + '</table>';
   }
 
   // -- the arrs against nuarr
   if(t.arrs){
     h+='<div class="ph">Sonarr and Radarr</div><table>';
-    h+=row('Arrs manage', fmt(t.arrs)+(t.arr_bytes?` <span class="dim">· ${gb(t.arr_bytes)}</span>`:'')+age(t.arrs_age_s));
+    h+=row('Arrs manage', N(t.arrs)+(t.arr_bytes?` <span class="dim">· ${S(t.arr_bytes)}</span>`:'')+age(t.arrs_age_s));
     const ba=t.by_arr||{}, mb=t.mine_by_arr||{};
     for(const k of [...new Set([...Object.keys(ba),...Object.keys(mb)])].sort())
-      h+=row(esc(k), (ba[k]?fmt(ba[k].n)+' in the arr · ':'')+fmt((mb[k]||{}).n||0)+' in nuarr');
+      h+=row(esc(k), (ba[k]?N(ba[k].n)+' in the arr · ':'')+N((mb[k]||{}).n||0)+' in nuarr');
     const g=t.gap;
     if(g && g.total!=null){
-      if(g.fixable) h+=row(lnk(fmt(g.fixable)+' to put right',"location.href='/settings#arrgap'",'warn'),'');
+      if(g.fixable) h+=row(lnk(N(g.fixable)+' to put right',"location.href='/settings#arrgap'",'warn'),'');
       for(const [why,v] of Object.entries(g.by_why||{}))
-        h+=row(lnk(esc(why),"location.href='/settings#arrgap'",'dim'), fmt(v.n||0)+(v.bytes?` <span class="dim">· ${gb(v.bytes)}</span>`:''));
+        h+=row(lnk(esc(why),"location.href='/settings#arrgap'",'dim'), N(v.n||0)+(v.bytes?` <span class="dim">· ${S(v.bytes)}</span>`:''));
       if(!g.total) h+=row('<span class="ok">every file the arrs manage is here</span>','');
     } else if((t.arrs||0)>(t.mine||0)){
-      h+=row(lnk(fmt(t.arrs-t.mine)+' unaccounted for',"location.href='/settings#arrgap'",'warn'),'');
+      h+=row(lnk(N(t.arrs-t.mine)+' unaccounted for',"location.href='/settings#arrgap'",'warn'),'');
     }
-    if(t.no_arr) h+=row(lnk(fmt(t.no_arr)+' here that no arr tracks',"drill({no_arr:1,t:'Files no arr tracks'})",'warn'),'');
+    if(t.no_arr) h+=row(lnk(N(t.no_arr)+' here that no arr tracks',"drill({no_arr:1,t:'Files no arr tracks'})",'warn'),'');
     h+='</table>';
   }
   const odd=[['Unmanaged',s.orphans],['Extras',s.extras],['Duplicates',s.duplicates]].filter(([,v])=>v&&v.n);
   if(odd.length)
-    h+='<table>'+odd.map(([k,v])=>row(k, fmt(v.n)+(v.bytes?` <span class="dim">· ${gb(v.bytes)}</span>`:''))).join('')+'</table>';
+    h+='<table>'+odd.map(([k,v])=>row(k, N(v.n)+(v.bytes?` <span class="dim">· ${S(v.bytes)}</span>`:''))).join('')+'</table>';
 
   // -- the pool
   const ds=s.disks||[];
@@ -19869,17 +19919,17 @@ function paintLibBox(){
     const used=ds.reduce((n,d)=>n+(d.used||0),0), free=ds.reduce((n,d)=>n+(d.free||0),0);
     const cap=used+free, pu=cap?used/cap*100:0, tr=s.pool_trend||{};
     h+=`<div class="ph">Pool — ${ds.length} disks</div><table>`
-      + row('Used', `${gb(used)} of ${gb(cap)} <span class="dim">(${pu.toFixed(1)}%)</span>`)
-      + row('Free', gb(free))
-      + (tr.bpd ? row('Growing', `${gb(Math.abs(tr.bpd))} a day`+(tr.bpd<0?' <span class="dim">(shrinking)</span>':'')) : '')
+      + row('Used', `${S(used)} of ${S(cap)} <span class="dim">(</span>${pc(pu.toFixed(1)+'%')}<span class="dim">)</span>`)
+      + row('Free', S(free))
+      + (tr.bpd ? row('Growing', `${S(Math.abs(tr.bpd))} a day`+(tr.bpd<0?' <span class="dim">(shrinking)</span>':'')) : '')
       + (tr.days_left ? row('Full in', `about ${Math.round(tr.days_left)} days`, tr.days_left<30?'warn':'') : '')
       + '</table>' + bar(pu, pu>=90?'var(--bad)':pu>=80?'var(--warn)':'var(--acc)')
       + '<table style="margin-top:6px">'
       + ds.map(d=>{ const p=d.pct_used||0;
-          return `<tr><td>${esc(d.pool_disk||'?')}</td><td class="v">${fmt(d.n||0)}</td>`
-            + `<td class="v">${gb(d.free||0)} free</td>`
+          return `<tr><td>${esc(d.pool_disk||'?')}</td><td class="v">${N(d.n||0)}</td>`
+            + `<td class="v">${S(d.free||0)} free</td>`
             + `<td class="lb">${bar(p, p>=90?'var(--bad)':p>=80?'var(--warn)':'var(--acc)')}</td>`
-            + `<td class="v dim">${p.toFixed(0)}%</td></tr>`; }).join('')
+            + `<td class="v">${pc(p.toFixed(0)+'%')}</td></tr>`; }).join('')
       + '</table>';
   }
   setHTML(pop, h);

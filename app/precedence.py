@@ -63,7 +63,7 @@ import time
 
 from .db import cursor
 
-ORDER = ("decode", "listen", "audio", "subread", "transcode", "sub_ocr", "qwen", "verify", "submake", "subs",
+ORDER = ("samecheck", "decode", "listen", "audio", "subread", "transcode", "sub_ocr", "qwen", "verify", "submake", "subs",
          "subtiming")
 RANK = {k: i for i, k in enumerate(ORDER)}
 # WHAT EACH KIND ACTUALLY WAITS FOR - not everything before it in ORDER,
@@ -88,7 +88,13 @@ PREREQS = {"transcode": ("decode", "listen", "audio", "subread"),
            # the timing is measured on the container the others leave behind:
            # not before a rewrite replaces the file or a fix moves its tracks
            "subtiming": ("transcode", "sub_ocr", "submake", "subs")}
-POOL_OF_KIND = {"decode": "decode", "listen": "listen", "audio": "audio",
+# THE SAME-EPISODE CHECK GOES BEFORE EVERYTHING (2026-11-30): a new
+# episode that is really last week's is deleted, so nothing done to it before
+# that is worth doing. See samecheck.owed.
+PREREQS = {k: ("samecheck",) + v for k, v in PREREQS.items()}
+for _k in ("decode", "listen", "audio", "subread"):
+    PREREQS[_k] = ("samecheck",)
+POOL_OF_KIND = {"samecheck": "samecheck", "decode": "decode", "listen": "listen", "audio": "audio",
                 "subread": "subread", "transcode": "encode",
                 "sub_ocr": "subocr", "submake": "submake", "subs": "subs",
                 "subtiming": "subtiming", "verify": "verify", "qwen": "qwen"}
@@ -224,7 +230,12 @@ def _transcode_owed(cur, f: dict) -> bool:
     return (f.get("state") or "") in ("new", "eligible", "queued", "running")
 
 
-ORACLE = {"decode": _decode_owed, "listen": _listen_owed, "audio": _audio_owed,
+def _samecheck_owed(cur, f: dict) -> bool:
+    from . import samecheck
+    return samecheck.owed(int(f["id"]))
+
+
+ORACLE = {"samecheck": _samecheck_owed, "decode": _decode_owed, "listen": _listen_owed, "audio": _audio_owed,
           "subread": _subread_owed, "transcode": _transcode_owed}
 
 
@@ -417,7 +428,8 @@ def eligible_breakdown(force: bool = False) -> dict:
 
 
 # What each prerequisite is called on a page, and where its own system lives.
-WHERE = {"decode": ("the decode check", "#health"),
+WHERE = {"samecheck": ("the same-episode check", "/settings#janitor@samBox"),
+         "decode": ("the decode check", "#health"),
          "listen": ("audio listening", "#alang"),
          "audio": ("audio tag fixes", "#alang"),
          "subread": ("subtitle reads", "#lang")}
@@ -495,7 +507,10 @@ def promote(file_id: int, prereq: str, blocking: str = "") -> None:
     # request now and the feeder reads it.
     WANTED.setdefault(prereq, set()).add(int(file_id))
     try:
-        if prereq == "listen":
+        if prereq == "samecheck":
+            from . import samecheck
+            samecheck.check_now(int(file_id))
+        elif prereq == "listen":
             from . import audiolang
             audiolang.queue_check(int(file_id), blocking=True)
     except Exception:                                        # noqa: BLE001

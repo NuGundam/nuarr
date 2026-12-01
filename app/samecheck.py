@@ -246,6 +246,98 @@ def _pending(limit: int = PASS) -> list:
     return out
 
 
+# FIRST, BEFORE ANY WORK (2026-11-30). FBI S09E08 came in four times in an
+# evening, each a copy of S09E07; each was decoded, listened to and encoded
+# to HEVC before this check - an idle-time job - got to it. A new episode now
+# owes this check before every other system: precedence.py holds its decode,
+# listen, subtitle read and encode until the pairs are compared, and a held
+# file is compared at once rather than when the pool is next quiet.
+FRESH_S = 3 * 86400.0            # a landing this recent owes the check first
+_COLS = ("id, arr_name, arr_file_id, arr_parent_id, path, library, title, season, episode, "
+         "duration, audio_langs, pool_disk, first_seen")
+_NOW: set = set()                # file ids being compared right now
+_LOOP = None
+
+
+def pairs_for(file_id: int) -> list:
+    """[(file, neighbour)] for one file, not compared yet - the same rules as
+    _pending, for one file."""
+    if not _READY:
+        init()
+    with cursor() as cur:
+        r = cur.execute(f"SELECT {_COLS} FROM files WHERE id=?", (int(file_id),)).fetchone()
+        if not r:
+            return []
+        r = dict(r)
+        sonarr = {c.name for c in SETTINGS.arrs if c.enabled and c.kind == "sonarr"}
+        n = _num(r["episode"])
+        if (r["arr_name"] not in sonarr or not r["arr_file_id"] or n is None
+                or not r["season"] or int(r["season"]) <= 0
+                or float(r["duration"] or 0) <= MIN_LEN_S):
+            return []
+        out = []
+        for m in (n - 1, n - 2, n + 1):
+            for o in cur.execute(
+                    f"SELECT {_COLS} FROM files WHERE arr_name=? AND arr_parent_id=? AND season=? "
+                    "  AND duration > ? AND arr_file_id IS NOT NULL AND id != ? "
+                    "  AND state NOT IN ('deleted','duplicate')",
+                    (r["arr_name"], r["arr_parent_id"], r["season"], MIN_LEN_S, r["id"])):
+                o = dict(o)
+                if _num(o["episode"]) != m:
+                    continue
+                if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+                    continue
+                done = cur.execute(
+                    "SELECT 1 FROM same_checked WHERE (file_id=? AND other_id=? AND size_key=?) "
+                    "   OR (file_id=? AND other_id=? AND size_key=?) LIMIT 1",
+                    (r["id"], o["id"], _key(r, o), o["id"], r["id"], _key(o, r))).fetchone()
+                if not done:
+                    out.append((r, o))
+        return out
+
+
+def owed(file_id: int) -> bool:
+    """Does this file still owe the same-episode check before other work?
+    Cheap for the 99 % that are old: one row read."""
+    try:
+        if not enabled():
+            return False
+        with cursor() as cur:
+            r = cur.execute("SELECT first_seen FROM files WHERE id=?", (int(file_id),)).fetchone()
+        if not r or float(r["first_seen"] or 0) < time.time() - FRESH_S:
+            return False
+        # a pair that could not be read is asked again later; it holds nothing
+        return any(_LATER.get((a["id"], b["id"]), 0) <= time.time() for a, b in pairs_for(file_id))
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+async def _check_file(file_id: int) -> None:
+    try:
+        for pair in pairs_for(file_id):
+            if _LATER.get((pair[0]["id"], pair[1]["id"]), 0) > time.time():
+                continue
+            joblog.log(f"same episode: checking {pair[0]['title']} {_tag(pair[0])} against "
+                       f"{_tag(pair[1])} before anything else is done to it", "info")
+            await _do_one(pair)
+    except Exception as e:                                       # noqa: BLE001
+        joblog.log(f"same episode: first check of file {file_id}: {type(e).__name__}: {e}", "warn")
+    finally:
+        _NOW.discard(int(file_id))
+
+
+def check_now(file_id: int) -> None:
+    """Compare this file with its neighbours now. Callable from any thread."""
+    fid = int(file_id)
+    if fid in _NOW or _LOOP is None:
+        return
+    _NOW.add(fid)
+    try:
+        asyncio.run_coroutine_threadsafe(_check_file(fid), _LOOP)
+    except Exception:                                            # noqa: BLE001
+        _NOW.discard(fid)
+
+
 def _tag(r: dict) -> str:
     return f"S{int(r['season']):02}E{int(r['episode']):02}"
 
@@ -322,6 +414,8 @@ async def _found(a: dict, b: dict, res: dict) -> None:
             (bad["id"], good["id"], bad["path"], f"{bad['title']} {_tag(bad)}", why, bad["arr_file_id"],
              0 if w is None else 1, time.time()))
     joblog.log(f"same episode: {bad['title']} {_tag(bad)} - {why}", "warn")
+    if w is not None and await _too_many(bad, ebad, why):
+        return
     if w is not None:
         from . import integrity, remedy
         await remedy.auto([f for f in findings() if f["file_id"] == bad["id"]], KEY,
@@ -332,6 +426,50 @@ async def _found(a: dict, b: dict, res: dict) -> None:
             userinput.rows(fresh=True)
         except Exception:                                        # noqa: BLE001
             pass
+
+
+REPEAT_N = 3                     # copies of one fake in a day before searching stops
+REPEAT_REST_S = 24 * 3600.0
+
+
+async def _too_many(bad: dict, ebad: dict, why: str) -> bool:
+    """The third fake of one aired episode inside a day: every indexer is
+    carrying the same mislabelled copy (FBI S09E08 - Amazon's own file was
+    S09E07, and four groups posted it). Each replace fetched another copy of
+    it. Delete this one and leave the episode unmonitored for a day."""
+    with cursor() as cur:
+        n = cur.execute("SELECT COUNT(*) n FROM same_episode WHERE title=? AND certain=1 AND at > ?",
+                        (f"{bad['title']} {_tag(bad)}", time.time() - 86400)).fetchone()["n"]
+    if n < REPEAT_N or not ebad.get("id") or not bad.get("arr_file_id"):
+        return False
+    from .arr import shared_client
+    cl = shared_client(next(c for c in SETTINGS.arrs if c.name == bad["arr_name"]))
+    until = time.time() + REPEAT_REST_S
+    if ebad.get("monitored"):
+        await cl._put("/episode/monitor", {"episodeIds": [ebad["id"]], "monitored": False})
+        kv_set(HOLDS, json.dumps([h for h in _holds() if h["episode"] != ebad["id"]] + [
+            {"arr": bad["arr_name"], "episode": ebad["id"], "air": _ts(ebad.get("airDateUtc")),
+             "until": until, "at": time.time(), "title": f"{bad['title']} {_tag(bad)}"}]))
+    try:
+        await cl.delete_file(int(bad["arr_file_id"]))
+    except Exception as e:                                       # noqa: BLE001
+        joblog.log(f"same episode: could not delete {bad['title']} {_tag(bad)}: {e}", "warn")
+        return True
+    did = (f"deleted the file; the {n}th copy of the same fake today - every indexer has the "
+           f"mislabelled one, so the episode is unmonitored until "
+           + time.strftime("%d %b %H:%M", time.localtime(until)))
+    with cursor() as cur:
+        cur.execute("UPDATE files SET state='deleted', state_reason=?, updated_at=? WHERE id=?",
+                    (f"rejected: {did}"[:400], time.time(), bad["id"]))
+        cur.execute("INSERT INTO history(file_id,event,detail,at) VALUES(?,?,?,?)",
+                    (bad["id"], "deleted", f"nuarr rejected this release — {why}: {did}"[:600], time.time()))
+    joblog.log(f"same episode: {bad['title']} {_tag(bad)}: {did}", "warn")
+    try:
+        from . import plexqueue
+        plexqueue.enqueue(bad["id"], bad["path"] or "", why="the release was rejected and deleted")
+    except Exception:                                            # noqa: BLE001
+        pass
+    return True
 
 
 # ------------------------------------------------------------- the panel ----
@@ -496,7 +634,7 @@ async def release_holds() -> int:
                     continue                                     # the episode is gone
                 raise
             air = _ts(e.get("airDateUtc")) or h["air"]
-            if air > time.time():
+            if air > time.time() or float(h.get("until") or 0) > time.time():
                 left.append({**h, "air": air})
                 continue
             await cl._put("/episode/monitor", {"episodeIds": [h["episode"]], "monitored": True})
@@ -523,7 +661,9 @@ async def _hold_loop() -> None:
 
 
 async def watch() -> None:
+    global _LOOP
     from . import idle
+    _LOOP = asyncio.get_running_loop()
     await asyncio.to_thread(init)
     await asyncio.sleep(200)
     asyncio.create_task(_hold_loop())

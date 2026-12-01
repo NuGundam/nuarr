@@ -345,6 +345,10 @@ async def _find(a, want: dict, source: str, client, label: str) -> dict:
     packs = sorted([c for c in cands if c["pack"]], key=_key, reverse=True)
     order: list = []
     pack_why = ""
+    if want.get("single_only"):
+        # a replace is for one episode: a pack would download the season and
+        # could swap out episodes nobody asked about
+        packs = []
     if a.kind == "sonarr" and packs:
         files = [f for f in (await client._get("/episodefile", seriesId=want["seriesId"]) or [])
                  if int(f.get("seasonNumber") or -1) == int(want["season"])]
@@ -419,6 +423,7 @@ async def replace(row: dict, reason: str = "", exclude: str = "") -> dict:
     except Exception as e:                                       # noqa: BLE001
         return {"ok": False, "why": f"{type(e).__name__}: {e}"[:200]}
     want["exclude"] = exclude
+    want["single_only"] = True
     return await find(a, want, source=f"refetch: {reason}"[:120] if reason else "refetch")
 
 
