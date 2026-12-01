@@ -944,6 +944,14 @@ def _burn_looks_dialogue(s: dict, pool: list[dict], minutes: float = 0.0) -> str
     the other tracks in the same language.
     """
     title = _title(s)
+    # A TRACK NUARR MADE IS THE SCRIPT (2026-11-30). The Subtitle maker embeds
+    # "English (nuarr)" with the default flag; on Texhnolyze S01E01 and E03 a
+    # conversion planned before the make ran after it, the "Default flag
+    # (non-dialogue)" rule took that track - quiet episodes, under ten lines a
+    # minute, no other track to compare with - and burned the whole made
+    # script into the picture, then dropped the track.
+    if "(nuarr)" in (title or "").lower():
+        return f"titled {title!r} - made by nuarr's Subtitle maker, the full script"
     if BURN_NEVER_TITLE_RE.search(title or ""):
         return f"titled {title!r}, which names the full script"
     # A TITLE THAT SAYS SIGNS OR SONGS IS TAKEN AT ITS WORD - and only that:
