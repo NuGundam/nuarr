@@ -10046,8 +10046,11 @@ def api_samecheck():
 
 
 @app.post("/api/samecheck/run")
-async def api_samecheck_run():
+async def api_samecheck_run(file_id: int = 0):
     from . import samecheck
+    if file_id:
+        # one file against its whole season, now, whatever the machine is doing
+        samecheck.check_now(int(file_id))
     return await samecheck.look_now()
 
 

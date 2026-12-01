@@ -41,7 +41,7 @@ import time
 from datetime import datetime
 
 from . import joblog
-from .config import NO_WINDOW, SETTINGS
+from .config import DB_PATH, NO_WINDOW, SETTINGS
 from .db import cursor, kv_get, kv_set
 
 KIND = "file/same-episode"
@@ -221,11 +221,14 @@ def _pending(limit: int = PASS) -> list:
                     seasons[k][n] = dict(r)
         done = {(r[0], r[1], r[2]) for r in cur.execute("SELECT file_id, other_id, size_key FROM same_checked")}
     out, seen = [], set()
+    sweep = []
     for r in new:
         n = _num(r["episode"])
         if n is None:
             continue
         s = seasons.get((r["arr_name"], r["arr_parent_id"], r["season"])) or {}
+        if float(r["first_seen"] or 0) > time.time() - SWEEP_DAYS * 86400 and _sweeps(r, s):
+            sweep += [(r, s[m]) for m in sorted(s) if m not in (n, n - 1, n - 2, n + 1)]
         for m in (n - 1, n - 2, n + 1):
             o = s.get(m)
             if not o or o["id"] == r["id"]:
@@ -243,6 +246,21 @@ def _pending(limit: int = PASS) -> list:
             out.append((r, o))
             if len(out) >= limit:         # a short pass, so a new arrival is not behind the backlog
                 return out
+    # THE REST OF THE SEASON, after every neighbour pair: cheap - see screen()
+    for r, o in sweep:
+        pair = frozenset((r["id"], o["id"]))
+        if o["id"] == r["id"] or pair in seen:
+            continue
+        seen.add(pair)
+        if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+            continue
+        if (r["id"], o["id"], _key(r, o)) in done or (o["id"], r["id"], _key(o, r)) in done:
+            continue
+        if _LATER.get((r["id"], o["id"]), 0) > time.time():
+            continue
+        out.append((r, o))
+        if len(out) >= limit:
+            return out
     return out
 
 
@@ -275,24 +293,27 @@ def pairs_for(file_id: int) -> list:
                 or not r["season"] or int(r["season"]) <= 0
                 or float(r["duration"] or 0) <= MIN_LEN_S):
             return []
+        season = [dict(o) for o in cur.execute(
+            f"SELECT {_COLS} FROM files WHERE arr_name=? AND arr_parent_id=? AND season=? "
+            "  AND duration > ? AND arr_file_id IS NOT NULL AND id != ? "
+            "  AND state NOT IN ('deleted','duplicate')",
+            (r["arr_name"], r["arr_parent_id"], r["season"], MIN_LEN_S, r["id"]))]
+        # neighbours first (the usual fake), then - for the newest episode - the rest
+        if not _sweeps(r, {_num(o["episode"]): 1 for o in season if _num(o["episode"]) is not None}):
+            season = [o for o in season if _near(r, o)]
+        near = {n - 1: 0, n - 2: 1, n + 1: 2}
+        season = [o for o in season if _num(o["episode"]) is not None and _num(o["episode"]) != n]
+        season.sort(key=lambda o: (near.get(_num(o["episode"]), 3), _num(o["episode"])))
         out = []
-        for m in (n - 1, n - 2, n + 1):
-            for o in cur.execute(
-                    f"SELECT {_COLS} FROM files WHERE arr_name=? AND arr_parent_id=? AND season=? "
-                    "  AND duration > ? AND arr_file_id IS NOT NULL AND id != ? "
-                    "  AND state NOT IN ('deleted','duplicate')",
-                    (r["arr_name"], r["arr_parent_id"], r["season"], MIN_LEN_S, r["id"])):
-                o = dict(o)
-                if _num(o["episode"]) != m:
-                    continue
-                if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
-                    continue
-                done = cur.execute(
-                    "SELECT 1 FROM same_checked WHERE (file_id=? AND other_id=? AND size_key=?) "
-                    "   OR (file_id=? AND other_id=? AND size_key=?) LIMIT 1",
-                    (r["id"], o["id"], _key(r, o), o["id"], r["id"], _key(o, r))).fetchone()
-                if not done:
-                    out.append((r, o))
+        for o in season:
+            if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+                continue
+            done = cur.execute(
+                "SELECT 1 FROM same_checked WHERE (file_id=? AND other_id=? AND size_key=?) "
+                "   OR (file_id=? AND other_id=? AND size_key=?) LIMIT 1",
+                (r["id"], o["id"], _key(r, o), o["id"], r["id"], _key(o, r))).fetchone()
+            if not done:
+                out.append((r, o))
         return out
 
 
@@ -338,6 +359,111 @@ def check_now(file_id: int) -> None:
         _NOW.discard(fid)
 
 
+# THE WHOLE SEASON (2026-12-01). The third FBI S09E08 fake that evening
+# was S09E01 - seven weeks back, so the neighbour check (E06, E07) passed it.
+# Every other episode of the season is now compared too, cheaply:
+#  - the new file's two deciding clips are read once, not once per pair;
+#  - each other episode's sound around those places is read once and kept
+#    on disk (FP_DIR, ~0.2 MB a place), so the next arrival in that season
+#    pays nothing for it;
+#  - a screen is two correlations in memory. Only a screen that hits gets
+#    the full six-clip compare.
+SWEEP_DAYS = 7                   # the backlog; a new arrival is swept as it lands
+SWEEP_GRID_S = 60.0              # windows start on a minute, so arrivals share them
+FP_DIR = os.path.join(os.path.dirname(DB_PATH), "samefp")
+FP_KEEP_S = 14 * 86400.0
+_CLIPS: dict = {}                # (file id, arr file id, point, stream) -> clip
+_DOING: dict = {}                # file id -> what is being compared and why, for the panel
+
+
+def _near(a: dict, b: dict) -> bool:
+    na, nb = _num(a["episode"]), _num(b["episode"])
+    return na is not None and nb is not None and abs(na - nb) <= 2
+
+
+def _sweeps(r: dict, season: dict) -> bool:
+    """Only the season's newest episode is swept: that is where a fake lands
+    (a new week's episode that is really an old one). Swept for every file of
+    a season pack it would be n x n pairs for packs that are never fakes."""
+    n = _num(r["episode"])
+    return n is not None and n >= max(season or {n: 0})
+
+
+def why_line(pair) -> str:
+    a, b = pair
+    if _near(a, b):
+        return (f"{a['title']} {_tag(a)}: is it really {_tag(b)}? - the episode beside it, "
+                f"the usual mislabelled copy")
+    return (f"{a['title']} {_tag(a)}: is it really {_tag(b)}? - whole-season sweep, "
+            f"an older episode under a new name")
+
+
+def _clip(a: dict, i: int, stream: int):
+    k = (a["id"], a.get("arr_file_id"), i, stream)
+    if k not in _CLIPS:
+        f = _sound(a["path"], POINTS[i] * float(a["duration"]), CLIP_S, stream)
+        ok = f is not None and len(f[0]) >= CLIP_S * SR / HOP * .6 and f[1] >= QUIET
+        while len(_CLIPS) >= 64:
+            _CLIPS.pop(next(iter(_CLIPS)))
+        _CLIPS[k] = f[0] if ok else None
+    return _CLIPS[k]
+
+
+def _window(b: dict, at: float, stream: int):
+    """b's sound from REACH_S before `at` to REACH_S after the clip, from the
+    disk cache when another arrival already asked for it."""
+    import math
+    import numpy as np
+    start = max(0.0, math.floor((at - REACH_S) / SWEEP_GRID_S) * SWEEP_GRID_S)
+    path = os.path.join(FP_DIR, f"{b['id']}_{b.get('arr_file_id')}_{stream}_{int(start)}.npy")
+    try:
+        w = np.load(path).astype(np.float64)
+        os.utime(path)
+        return w
+    except Exception:                                            # noqa: BLE001
+        pass
+    f = _sound(b["path"], start, CLIP_S + 2 * REACH_S + SWEEP_GRID_S, stream)
+    if f is None:
+        return None
+    try:
+        os.makedirs(FP_DIR, exist_ok=True)
+        np.save(path, f[0].astype(np.float16))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return f[0]
+
+
+def screen(a: dict, b: dict) -> dict:
+    """Two clips of a looked for in b. 'maybe' = one hit; the full compare
+    then decides."""
+    sa, sb = _streams(a, b)
+    pts = []
+    for i in (0, 1):
+        c = _clip(a, i, sa)
+        w = None if c is None else _window(b, POINTS[i] * float(a["duration"]), sb)
+        if c is None or w is None or len(w) < len(c):
+            pts.append(None)
+            continue
+        pts.append(round(_best(c, w)[0], 3))
+    heard = [x for x in pts if x is not None]
+    if not heard:
+        return {"verdict": "unknown", "points": pts}
+    return {"verdict": "maybe" if any(x >= HIT for x in heard) else "different", "points": pts}
+
+
+def prune_fp() -> int:
+    """Windows nobody asked for in FP_KEEP_S go."""
+    n = 0
+    try:
+        for e in os.scandir(FP_DIR):
+            if e.name.endswith(".npy") and e.stat().st_mtime < time.time() - FP_KEEP_S:
+                os.remove(e.path)
+                n += 1
+    except FileNotFoundError:
+        pass
+    return n
+
+
 def _tag(r: dict) -> str:
     return f"S{int(r['season']):02}E{int(r['episode']):02}"
 
@@ -379,7 +505,16 @@ async def _do_one(pair, report=None) -> dict:
     _LATER[(a["id"], b["id"])] = time.time() + RETRY_S
     if not (os.path.exists(a["path"]) and os.path.exists(b["path"])):
         return {"ok": False}                # being replaced or renamed; asked again next pass
-    res = await asyncio.to_thread(compare, a, b)
+    _DOING[a["id"]] = why_line(pair)
+    try:
+        if _near(a, b):
+            res = await asyncio.to_thread(compare, a, b)
+        else:
+            res = await asyncio.to_thread(screen, a, b)
+            if res["verdict"] == "maybe":
+                res = {**await asyncio.to_thread(compare, a, b), "sweep": True}
+    finally:
+        _DOING.pop(a["id"], None)
     if res["verdict"] == "unknown" and not (os.path.exists(a["path"]) and os.path.exists(b["path"])):
         return {"ok": False}
     if res["verdict"] == "same":
@@ -400,6 +535,8 @@ async def _found(a: dict, b: dict, res: dict) -> None:
     heard = [x for x in res["points"] if x is not None]
     why = (f"same recording as {_tag(good)} ({sum(x >= HIT for x in heard)} of {len(heard)} clips match, "
            f"{min(heard):.2f}-{max(heard):.2f})")
+    if res.get("sweep"):
+        why += ", found by the whole-season sweep"
     if w is None:
         why += " - the dates do not say which of the two is the wrong one"
     else:
@@ -450,6 +587,14 @@ async def _too_many(bad: dict, ebad: dict, why: str) -> bool:
         kv_set(HOLDS, json.dumps([h for h in _holds() if h["episode"] != ebad["id"]] + [
             {"arr": bad["arr_name"], "episode": ebad["id"], "air": _ts(ebad.get("airDateUtc")),
              "until": until, "at": time.time(), "title": f"{bad['title']} {_tag(bad)}"}]))
+    grab = None
+    try:
+        from . import refetch
+        p = await refetch.plan(int(bad["id"]), why)
+        if p.get("grab_id") and not p.get("season_pack"):
+            grab = (int(p["grab_id"]), p.get("release") or "")
+    except Exception:                                            # noqa: BLE001
+        pass
     try:
         await cl.delete_file(int(bad["arr_file_id"]))
     except Exception as e:                                       # noqa: BLE001
@@ -458,6 +603,13 @@ async def _too_many(bad: dict, ebad: dict, why: str) -> bool:
     did = (f"deleted the file; the {n}th copy of the same fake today - every indexer has the "
            f"mislabelled one, so the episode is unmonitored until "
            + time.strftime("%d %b %H:%M", time.localtime(until)))
+    if grab:
+        # the name goes on the blocklist, so it is not fetched again tomorrow
+        try:
+            await cl.mark_failed(grab[0])
+            did += f"; blocklisted {grab[1]!r}"
+        except Exception as e:                                   # noqa: BLE001
+            did += f"; could not blocklist {grab[1]!r}: {type(e).__name__}"
     with cursor() as cur:
         cur.execute("UPDATE files SET state='deleted', state_reason=?, updated_at=? WHERE id=?",
                     (f"rejected: {did}"[:400], time.time(), bad["id"]))
@@ -654,6 +806,10 @@ async def _hold_loop() -> None:
     while True:
         schedules.beat("samecheck")
         try:
+            await asyncio.to_thread(prune_fp)
+        except Exception:                                        # noqa: BLE001
+            pass
+        try:
             await release_holds()
         except Exception as e:                                   # noqa: BLE001
             joblog.log(f"same episode holds: {type(e).__name__}: {e}", "warn")
@@ -668,9 +824,10 @@ async def watch() -> None:
     await asyncio.sleep(200)
     asyncio.create_task(_hold_loop())
     await idle.run(KEY, TITLE, _pending, _do_one,
-                   label=lambda p: f"{p[0]['title']} {_tag(p[0])} / {_tag(p[1])}"[:120],
+                   label=lambda p: (f"{p[0]['title']} {_tag(p[0])} = {_tag(p[1])}?"
+                                    + ("" if _near(*p) else " (season sweep)"))[:120],
                    disk_of=lambda p: p[0].get("pool_disk") or "",
-                   note_of=lambda p: f"listening for the same episode twice ({_tag(p[0])} / {_tag(p[1])})",
+                   note_of=why_line,
                    system_name=TITLE, goto="/settings#janitor@samBox")
 
 
@@ -678,7 +835,8 @@ def worker_row() -> dict:
     """This check as a lane in the Processing system: running, waiting, its switch."""
     from . import idle
     p = idle.progress(KEY)
-    run = bool(p.get("running"))
+    doing = next(iter(_DOING.values()), "")
+    run = bool(p.get("running")) or bool(doing)
     try:
         # COUNTED ONCE A MINUTE, AND THE MINUTE IS REMEMBERED. This row is in
         # the jobs feed every page asks for every 2 s; it compared against
@@ -690,5 +848,10 @@ def worker_row() -> dict:
     except Exception:                                            # noqa: BLE001
         left = 0
     return {"key": KEY, "pool": "same", "label": TITLE, "running": 1 if run else 0, "cap": 1,
-            "paused": not enabled(), "now": ("listening" if run else ""), "queued": int(left),
-            "hint": "Listens to each new episode next to its neighbours and finds one that is really the episode beside it under a new name. One pair at a time, only while the machine is quiet. Its results are on Settings - Janitor."}
+            "paused": not enabled(), "now": (doing or ("listening" if run else ""))[:110],
+            "queued": int(left),
+            "hint": ((f"Now: {doing}. " if doing else "")
+                     + "Listens to each new episode next to its neighbours, then screens it against every "
+                       "other episode of its season, and finds one that is really another episode under "
+                       "a new name. A new arrival is checked before any other work; the rest only while "
+                       "the machine is quiet. Its results are on Settings - Janitor.")}
