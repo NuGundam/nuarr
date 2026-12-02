@@ -706,7 +706,8 @@ async def watch_driver(interval_s: float = 300.0) -> None:
     await asyncio.sleep(60)
     while True:
         try:
-            now = _driver_version(max_age_s=0.0)
+            # nvidia-smi, off the loop (a 2 s stall every 5 min - audit 2026-12-01)
+            now = await asyncio.to_thread(_driver_version, max_age_s=0.0)
             seen = kv_get("nvenc.driver_seen") or ""
             if now and now != seen:
                 _forget_gpu_caches()

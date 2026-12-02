@@ -1240,7 +1240,7 @@ async def _reader_and_feeder() -> None:
                 from . import jobs as _jobs
                 await _jobs.in_work(subscan.scan, subscan.BATCH)
                 await _jobs.in_work(replan)
-                left = int(subscan.counts().get("left") or 0)
+                left = int((await _jobs.in_work(subscan.counts)).get("left") or 0)   # off the loop
         except Exception:                                        # noqa: BLE001
             pass
         try:
