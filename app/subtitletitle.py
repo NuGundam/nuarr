@@ -1122,8 +1122,14 @@ TITLE = "Subtitle titles against what the track carries"
 
 def _pending() -> list:
     """Every flagged track that has not been read. Not a slice of them."""
+    # RE-SCANNED WHEN IT HAS CHANGED, NOT ON EVERY ASK (audit 2026-12-01).
+    # The subtitle feeder asks every minute and the scan parses 39,000 stored
+    # probes (3.3 s). A read, a new probe or a button already zeroes
+    # _CACHE["at"], which forces the scan below; otherwise two minutes old is
+    # fresh enough to pick tracks to read.
     try:
-        refresh()
+        if not _CACHE.get("data") or time.time() - float(_CACHE.get("at") or 0) > 120:
+            refresh()
     except Exception:                                            # noqa: BLE001
         pass
     d = _CACHE.get("data") or {}

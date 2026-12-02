@@ -535,6 +535,9 @@ def reap_gone(stats: int = REAP_STATS) -> dict:
     return out
 
 
+_TYPICAL = {"at": 0.0, "d": 0.0}
+
+
 def _queued_work() -> tuple[dict, float]:
     """Remaining media-seconds per pool, plus a fallback per-file duration.
 
@@ -550,9 +553,13 @@ def _queued_work() -> tuple[dict, float]:
             "       SUM(CASE WHEN COALESCE(f.duration,0)<=0 THEN 1 ELSE 0 END) unknown "
             "FROM jobs j LEFT JOIN files f ON f.id=j.file_id "
             "WHERE j.state='queued' GROUP BY j.pool").fetchall()
-        avg = cur.execute(
-            "SELECT AVG(duration) d FROM files WHERE duration > 0").fetchone()
-    typical = float((avg["d"] if avg else 0) or 0) or 1800.0     # 30 min default
+        # the library's typical length barely moves: asked once in ten minutes,
+        # not on every 2 s jobs poll (a full scan of files)
+        if time.time() - _TYPICAL["at"] > 600:
+            avg = cur.execute(
+                "SELECT AVG(duration) d FROM files WHERE duration > 0").fetchone()
+            _TYPICAL.update(at=time.time(), d=float((avg["d"] if avg else 0) or 0))
+    typical = _TYPICAL["d"] or 1800.0     # 30 min default
     for r in rows:
         per_pool[r["pool"] or "encode"] = (float(r["known_s"] or 0)
                                            + float(r["unknown"] or 0) * typical)
@@ -2118,7 +2125,9 @@ async def enqueue(file_id: int, path: str, title: str = "",
     if kind == "transcode" and file_id:
         data = await probe(path)
         if data:
-            cache_probe(file_id, data)
+            # OFF THE LOOP: cache_probe asks remedy and subneed about the file
+            # (a 3.2 s event-loop stall measured in the 2026-12-01 audit)
+            await asyncio.to_thread(cache_probe, file_id, data)
 
     # THE ORDER THE SYSTEMS TAKE A FILE IN - see precedence.py. A transcode
     # is not queued while the decode check or the listener still owe this
@@ -2230,7 +2239,7 @@ async def enqueue(file_id: int, path: str, title: str = "",
         if data is None:                  # no file_id above: probe here
             data = await probe(path)
             if data:
-                cache_probe(file_id, data)
+                await asyncio.to_thread(cache_probe, file_id, data)
         if data:
             anime = rules.is_anime(path)
             try:
@@ -4754,7 +4763,7 @@ async def _run(job: Job, pool: str) -> None:
         data = await probe(job.path)
         if not data:
             raise RuntimeError("ffprobe returned nothing")
-        cache_probe(job.file_id, data)
+        await asyncio.to_thread(cache_probe, job.file_id, data)
         w.duration = float((data.get("format") or {}).get("duration") or 0)
         joblog.log(f"probe ok: {len(data.get('streams', []))} streams, "
                    f"{w.duration/60:.1f} min", "ok", job.id)
@@ -4840,7 +4849,7 @@ async def _run(job: Job, pool: str) -> None:
             if changed:
                 joblog.log("re-probing - a handler modified the file", "info", job.id)
                 data = await probe(job.path) or data
-                cache_probe(job.file_id, data)
+                await asyncio.to_thread(cache_probe, job.file_id, data)
                 anime = "\\Anime" in job.path
                 job.plan = rules.decide(data, anime=anime,
                                         filename=os.path.basename(job.path),
@@ -6336,7 +6345,7 @@ async def _flags_in_place(w: Worker, probe_data: dict) -> bool:
     try:
         data = await probe(job.path)
         if data:
-            cache_probe(job.file_id, data)
+            await asyncio.to_thread(cache_probe, job.file_id, data)
     except Exception:                                            # noqa: BLE001
         pass
     try:

@@ -516,7 +516,7 @@ async def _top_up_locked() -> int:
     # A deep queue on two spindles is not a full queue, it is a stuck one.
     # Trim it before deciding how much to add, so the depth check below is
     # measuring reachable work rather than a pile.
-    if _lopsided():
+    if await asyncio.to_thread(_lopsided):         # a jobs x files count, off the loop
         await asyncio.to_thread(rebalance)
 
     depth = _queued_depth()

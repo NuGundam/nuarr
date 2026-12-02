@@ -4117,7 +4117,14 @@ def _summary_impl():
     # the claim is "nuarr has written 74.5 TB where the sources were 77.0",
     # which is true regardless of what happened to those files later. Framing
     # it as "your library is 2.5 TB smaller" would be the claim it cannot make.
-    saved = _rows(
+    # A RECORD OF WORK DONE moves once per finished job, and the sum is
+    # 0.85 s over 198k rows; the summary is rebuilt every 3 s. Five minutes.
+    _sv = _MEMO.get("_saved_rollup")
+    if _sv and time.time() - _sv[0] < 300:
+        saved = dict(_sv[1])
+    else:
+        saved = None
+    saved = saved or _rows(
         "SELECT COUNT(*) n, "
         "       COALESCE(SUM(size_before),0) before_b, "
         "       COALESCE(SUM(size_after),0)  after_b, "
@@ -4127,6 +4134,8 @@ def _summary_impl():
         "                    THEN size_after-size_before ELSE 0 END),0) grew "
         "  FROM jobs WHERE state='done' "
         "   AND size_before IS NOT NULL AND size_after IS NOT NULL")[0]
+    if not (_sv and time.time() - _sv[0] < 300):
+        _MEMO["_saved_rollup"] = (time.time(), dict(saved))
     saved["net"] = (saved["before_b"] or 0) - (saved["after_b"] or 0)
     # EVERYTHING THAT NEEDS A HUMAN, in one list, for the Attention tile.
     # The file-error count was the tile's whole story, which meant "0 -
@@ -10533,8 +10542,30 @@ def api_files_raw(state: str | None = None, library: str | None = None,
     return "\n".join(out)
 
 
+_HIST_MEMO: dict = {}
+
+
 @app.get("/api/history")
 def api_history(limit: int = Query(100, le=1000), event: str | None = None):
+    # THE SAME 200 ROWS EVERY 5 s PER OPEN PAGE (audit 2026-12-01): 0.4 s of
+    # correlated subqueries each time. History only grows, so the newest id
+    # says whether anything changed; the file columns riding along (size,
+    # reason) are allowed to be up to a minute old.
+    try:
+        top = _rows("SELECT MAX(id) m FROM history")[0]["m"]
+    except Exception:                                    # noqa: BLE001
+        top = None
+    hit = _HIST_MEMO.get((limit, event))
+    if hit and top is not None and hit[0] == top and time.time() - hit[1] < 60:
+        return hit[2]
+    out = _api_history(limit, event)
+    if len(_HIST_MEMO) > 16:
+        _HIST_MEMO.clear()
+    _HIST_MEMO[(limit, event)] = (top, time.time(), out)
+    return out
+
+
+def _api_history(limit: int, event: str | None) -> dict:
     # f.size rides along so the Activity panel can show a file's current size
     # on rows that never ran a job - an upgrade or import has no
     # before/after pair, but the file it left behind has a size right now.
@@ -18536,10 +18567,14 @@ html.mobile header h1{font-size:18px;flex:1 1 auto}
    ordered - the buttons first, the chips after. */
 html.mobile header .right{display:contents}
 html.mobile header h1{order:0;flex:1 1 0;min-width:0;white-space:nowrap}
-/* The file/size/saved summary is what the tiles directly below say; in the
-   header it was the one thing stopping the name and the buttons sharing a
-   row on a phone. */
-html.mobile header #sub{display:none}
+/* THE LIBRARY BUTTON, ON ITS OWN LINE UNDER THE NAME (2026-12-01). The
+   header summary is now just "40,773 files" - the button that opens the
+   library popover with its Left to do list - and hiding it left a phone no
+   way in. The popover is pinned to the screen's width on a phone; at its
+   desktop 430 px minimum it ran off the right edge of a 375 px screen. */
+html.mobile header #sub{display:block;font-size:12.5px;margin:2px 0 0;line-height:1.3}
+html.mobile #libPop{position:fixed;left:8px !important;right:8px !important;top:64px;
+  min-width:0;max-width:none;width:auto;max-height:calc(100vh - 80px);overflow:auto;font-size:13px}
 html.mobile header .right > button,html.mobile header .gearbtn,html.mobile header .menu{order:1;flex:0 0 auto}
 html.mobile header #bootPill,html.mobile header #selfUse,html.mobile header #arrs,
 html.mobile header #ffPill,html.mobile header #mkvPill,html.mobile header #ctlPill{order:2}

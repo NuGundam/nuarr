@@ -2640,7 +2640,7 @@ def verdict_for(row) -> dict:
 # pass, the pipeline tile and the health check, several of them within the
 # same second. The rows only change when a verdict is stored, a tag is
 # rewritten or an answer is given, and each of those expires the memo.
-_MM_TTL = 15.0
+_MM_TTL = 300.0                  # mismatches_expire() runs on every store/answer (audit 2026-12-01)
 _MM: dict = {}
 
 

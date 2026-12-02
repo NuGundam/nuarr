@@ -429,7 +429,8 @@ async def _sync_file(cfg, file_id: int, parent_id: int | None, why: str,
         # second only when the value is falsy. A string quality defeats both.
         quality = _obj(_obj(rec.get("quality")).get("quality")).get("name")
         parent = parent_id or rec.get("seriesId") or rec.get("movieId")
-        disk = scanner.disk_of(path)
+        # off the loop: the first ask per volume runs PowerShell (a 9.8 s stall)
+        disk = await asyncio.to_thread(scanner.disk_of, path)
         lib = scanner._library_of(path)
         try:
             mtime = os.path.getmtime(path)

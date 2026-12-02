@@ -1335,14 +1335,21 @@ async def _heartbeat() -> None:
         await asyncio.sleep(CYCLE_S)
         try:
             since = time.time() - CYCLE_S
-            with cursor() as cur:
-                done = int(cur.execute(
-                    "SELECT COUNT(*) c FROM jobs WHERE kind='subread' "
-                    "  AND state='done' AND COALESCE(finished_at,0) > ?",
-                    (since,)).fetchone()["c"] or 0)
-                left = int(cur.execute(
-                    "SELECT COUNT(*) c FROM jobs WHERE kind='subread' "
-                    "  AND state IN ('queued','running')").fetchone()["c"] or 0)
+
+            # OFF THE LOOP, AND BY FINISH TIME (audit 2026-12-01): by state it
+            # walked every done job (0.5 s, 7-10 s with the database busy) on
+            # the event loop, which froze every page while it ran.
+            def _counts():
+                with cursor() as cur:
+                    d = int(cur.execute(
+                        "SELECT COUNT(*) c FROM jobs WHERE +kind='subread' "
+                        "  AND +state='done' AND finished_at > ?",
+                        (since,)).fetchone()["c"] or 0)
+                    l = int(cur.execute(
+                        "SELECT COUNT(*) c FROM jobs WHERE kind='subread' "
+                        "  AND state IN ('queued','running')").fetchone()["c"] or 0)
+                return d, l
+            done, left = await asyncio.to_thread(_counts)
             said = (f"{done} read this pass" if done else "idle - nothing read")
             if left:
                 said += f", {left} waiting"

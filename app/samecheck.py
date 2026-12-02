@@ -651,6 +651,20 @@ def keep(file_id: int) -> bool:
 
 
 _LEFT = {"at": 0.0, "n": 0}
+_LEFT_LOCK = __import__("threading").Lock()
+
+
+def _count_left() -> None:
+    """Recount what is left - by ONE caller (audit 2026-12-01). Three page
+    polls (workers, jobs, queue) all found the minute expired together and
+    each ran the whole count at once; the rest now keep the last number."""
+    if not _LEFT_LOCK.acquire(blocking=False):
+        return
+    try:
+        if time.time() - _LEFT["at"] > 60:
+            _LEFT.update(n=len(_pending(10 ** 9)), at=time.time())
+    finally:
+        _LEFT_LOCK.release()
 
 
 def stats() -> dict:
@@ -659,7 +673,7 @@ def stats() -> dict:
     if not _READY:
         init()
     if time.time() - _LEFT["at"] > 60:
-        _LEFT.update(n=len(_pending(10 ** 9)), at=time.time())
+        _count_left()
     with cursor() as cur:
         n = {r[0]: r[1] for r in cur.execute("SELECT verdict, COUNT(*) FROM same_checked GROUP BY 1")}
         last = [dict(r) for r in cur.execute(
@@ -843,7 +857,7 @@ def worker_row() -> dict:
         # _LEFT["at"] and never set it, so the whole list was counted on every
         # poll (0.36 s of database each, measured 2026-11-27).
         if time.time() - _LEFT["at"] > 60:
-            _LEFT.update(n=len(_pending(10 ** 9)), at=time.time())
+            _count_left()
         left = _LEFT["n"]
     except Exception:                                            # noqa: BLE001
         left = 0
