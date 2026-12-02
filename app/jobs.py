@@ -3896,8 +3896,12 @@ async def _recover_then_pump() -> None:
                 # mean the members are a different and faster place to look.
                 # On a single disk or a plain set of drives the two overlap,
                 # there is nothing faster to walk, and the probe is skipped.
-                root_keys = {diskload.key_for_path(r) for r in roots if r}
-                vol_keys = {diskload.key_for_path(v) for v in vols}
+                # off the loop: the first call samples the WMI disk counters
+                # (0.5 s at boot - audit 2026-12-01)
+                def _keys(ps):
+                    return {diskload.key_for_path(x) for x in ps if x}
+                root_keys = await asyncio.to_thread(_keys, list(roots))
+                vol_keys = await asyncio.to_thread(_keys, vols)
                 root_keys.discard(None)
                 vol_keys.discard(None)
                 aggregate = bool(vol_keys) and not (root_keys & vol_keys)

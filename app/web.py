@@ -6482,26 +6482,48 @@ def _moved(key: str, done, left) -> float:
     return float(cur.get("at") or now)
 
 
+_LEDGER_BASE: dict = {"at": 0.0, "t0": 0.0, "base": {}}
+
+
 def _pool_ledger() -> dict:
     now = time.time()
     if now - _LEDGER["at"] < 20:
         return _LEDGER["data"]
     out: dict = {}
     day = now - 86400
-    for r in _rows("SELECT COALESCE(pool, kind) p, state, COUNT(*) n, "
-                   "       MAX(finished_at) last, "
-                   "       SUM(CASE WHEN state='failed' AND COALESCE(finished_at,0) > ? "
-                   "                THEN 1 ELSE 0 END) recent_failed "
-                   "  FROM jobs GROUP BY COALESCE(pool, kind), state", (day,)):
-        d = out.setdefault(r["p"], {"done": 0, "queued": 0, "running": 0,
-                                    "failed": 0, "last": 0.0})
-        st = r["state"]
-        if st in ("done", "queued", "running"):
-            d[st] += int(r["n"] or 0)
-        if st == "failed":
-            d["failed"] += int(r["recent_failed"] or 0)
-        if st == "done" and r["last"]:
-            d["last"] = max(d["last"], float(r["last"]))
+
+    def row(p):
+        return out.setdefault(p, {"done": 0, "queued": 0, "running": 0,
+                                  "failed": 0, "last": 0.0})
+    # A BASE AND A DELTA (audit 2026-12-01). The GROUP BY over all 198k jobs
+    # took 0.65 s and ran every 20 s for the summary and the health card.
+    # Finished jobs do not change, so their counts are taken once in ten
+    # minutes up to a moment T0; each refresh adds only what finished after
+    # T0 (ix_jobs_finished) and asks the live index for queued/running.
+    if now - _LEDGER_BASE["at"] > 600:
+        t0 = now
+        base: dict = {}
+        for r in _rows("SELECT COALESCE(pool, kind) p, COUNT(*) n, MAX(finished_at) last "
+                       "  FROM jobs WHERE state='done' AND COALESCE(finished_at,0) <= ? "
+                       " GROUP BY COALESCE(pool, kind)", (t0,)):
+            base[r["p"]] = (int(r["n"] or 0), float(r["last"] or 0))
+        _LEDGER_BASE.update(at=now, t0=t0, base=base)
+    for p, (n, last) in _LEDGER_BASE["base"].items():
+        d = row(p)
+        d["done"] += n
+        d["last"] = max(d["last"], last)
+    for r in _rows("SELECT COALESCE(pool, kind) p, COUNT(*) n, MAX(finished_at) last FROM jobs "
+                   " WHERE finished_at > ? AND +state='done' GROUP BY 1",
+                   (_LEDGER_BASE["t0"],)):
+        d = row(r["p"])
+        d["done"] += int(r["n"] or 0)
+        d["last"] = max(d["last"], float(r["last"] or 0))
+    for r in _rows("SELECT COALESCE(pool, kind) p, COUNT(*) n FROM jobs "
+                   " WHERE finished_at > ? AND +state='failed' GROUP BY 1", (day,)):
+        row(r["p"])["failed"] += int(r["n"] or 0)
+    for r in _rows("SELECT COALESCE(pool, kind) p, state, COUNT(*) n FROM jobs "
+                   " WHERE state IN ('queued','running') GROUP BY 1, 2"):
+        row(r["p"])[r["state"]] += int(r["n"] or 0)
     # WHERE THE WAITING WORK IS. A pool with queued jobs and nothing running
     # is either held by the gate or has every queued file on a spindle
     # somebody is watching - and the row has to say which, or "0 running ·
