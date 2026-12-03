@@ -981,6 +981,10 @@ async def _startup() -> None:
     asyncio.create_task(hevcconvert.watch())
     from . import groupscore
     asyncio.create_task(groupscore.watch())
+    # The self-tuner: tries its own concurrency settings in measured rounds
+    # and keeps what is clearly faster (Erik, 2026-12-02 - "RSI").
+    from . import selftune
+    asyncio.create_task(selftune.watch())
     # The scorecard's second stage: measured groups -> three nuarr-owned
     # custom formats per arr, scored per profile. Writes only once armed.
     from . import grouptier
@@ -12320,6 +12324,24 @@ def api_groups_pause(on: int = 1):
     from . import groupscore
     groupscore.set_paused(bool(on))
     return {"paused": groupscore.paused()}
+
+
+@app.get("/api/selftune")
+def api_selftune():
+    from . import selftune
+    return selftune.status()
+
+
+@app.post("/api/selftune/on")
+def api_selftune_on(on: int = 1):
+    from . import selftune
+    return selftune.set_on(bool(on))
+
+
+@app.post("/api/selftune/undo")
+def api_selftune_undo(id: int):
+    from . import selftune
+    return selftune.undo(int(id))
 
 
 @app.get("/api/groups/tiers")
@@ -54429,6 +54451,51 @@ function paintWorkers(){
   const hint=document.getElementById('wtabhint');
   if(hint) hint.textContent = _wtab==='timing' ? '· holds & timing' : '· concurrency';
   if(_wtab!=='timing' && !_encLine) encLineFetch();
+  if(_wtab!=='timing'){
+    const wb=document.getElementById('workers');
+    if(wb){ const d=document.createElement('div'); d.id='stBox'; d.innerHTML=_stHtml; wb.appendChild(d); }
+    stLoad();
+  }
+}
+// ---- the self-tuner (selftune.py) ----
+let _stHtml='', _stBusy=false;
+async function stLoad(){
+  if(_stBusy) return; _stBusy=true;
+  try{ const d=await (await fetch('/api/selftune')).json(); _stHtml=stPaint(d); }
+  catch(e){ _stHtml=''; }
+  finally{ _stBusy=false; }
+  const el=document.getElementById('stBox'); if(el) el.innerHTML=_stHtml;
+}
+function stPaint(d){
+  const when=t=>t?new Date(t*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+  const knobs=(d.knobs||[]).map(k=>`<span style="margin-right:14px">${esc(k.label)} <b>${k.value??'?'}</b>
+      <span class="dim">(${k.lo}-${k.hi}${k.visited?' · checked '+when(k.visited):''})</span></span>`).join('');
+  const eps=(d.epochs||[]).length ? `<table style="font-size:11px;margin-top:6px;width:auto">
+      <tr class="dim"><td>round</td><td>value</td><td style="padding-left:10px">video / min</td><td style="padding-left:10px">busy</td><td style="padding-left:10px">jobs</td></tr>`
+      + d.epochs.map(e=>`<tr style="${e.kept?'':'opacity:.45'}"><td>${e.round}</td><td><b>${e.value}</b></td>
+          <td style="padding-left:10px">${e.kept?e.rate+' min':'not busy - redone'}</td>
+          <td style="padding-left:10px">${e.busy}/${e.mins} min</td><td style="padding-left:10px">${e.jobs}${e.failed?' · '+e.failed+' failed':''}</td></tr>`).join('')
+      + '</table>' : '';
+  const hist=(d.history||[]).slice(0,8).map(h=>`<div style="margin-top:3px"><span class="dim">${when(h.at)}</span>
+      ${esc(h.label)}: ${h.from??''}${h.to!=null&&h.to!==h.from?' → <b>'+h.to+'</b>':''} <span class="dim">- ${esc(h.why)}</span>
+      ${h.undoable?` <button style="font-size:10.5px;padding:0 6px" onclick="stUndo(${h.id})">Undo</button>`:''}</div>`).join('');
+  return `<div style="margin:6px 14px 12px;padding:9px 11px;border:1px solid var(--line,#333);border-radius:7px;font-size:12px">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <b>Self-tuner</b>
+      <button style="font-size:11px;padding:1px 9px" onclick="stOn(${d.on?0:1})">${d.on?'Switch off':'Switch on'}</button>
+      <span class="dim" style="font-size:11px">tries one setting at a time, a step either side, and keeps a value only if it measures clearly faster</span>
+    </div>
+    <div style="margin-top:5px">${esc(d.line||'')}</div>
+    <div style="margin-top:5px;font-size:11.5px">${knobs}</div>
+    ${eps}
+    ${hist?`<div style="margin-top:7px;font-size:11.5px"><b>Log</b>${hist}</div>`:''}
+  </div>`;
+}
+async function stOn(on){ await fetch('/api/selftune/on?on='+on,{method:'POST'}); stLoad(); }
+async function stUndo(id){
+  const r=await (await fetch('/api/selftune/undo?id='+id,{method:'POST'})).json();
+  const m=document.getElementById('wmsg'); if(m) m.textContent=r.message||'';
+  loadWorkers();
 }
 async function encLineFetch(){
   // WHICH HARDWARE, not just which door. "NVENC" tells you the API; the

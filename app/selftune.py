@@ -1,0 +1,531 @@
+r"""nuarr - the self-tuner: tries its own settings and keeps what measures better.
+
+ERIK, 2026-12-02: "with AI I heard there is a thing called RSI - can nuarr be
+made to do the same". Recursive self-improvement, the bounded kind: nuarr
+already learns per file (the VMAF search, the subtitle tools per show, the
+group scorecard) but the numbers that decide how much runs at once were
+picked by hand once. This measures them.
+
+ONE SETTING AT A TIME, IN ROUNDS. For the setting under test it takes the
+present value and one step either side (inside hard bounds), and in each of
+ROUNDS rounds runs every candidate for a measured window, in a shuffled order
+so time of day cannot favour one. A window starts after a warm-up (the jobs
+already running finish under the old value) and only counts if the queue had
+work waiting for at least BUSY_MIN of its minutes - nothing paused, nobody's
+playback holding a job, low-priority mode not halving the lane. An idle
+window says nothing about speed and is thrown away and run again.
+
+THE SCORE IS VIDEO ADVANCED PER BUSY MINUTE, sampled live from the running
+jobs each minute (see _sample - finished-job counts were far too noisy), a
+4K file counting four 1080p ones (the encoder's work is in pixels). A
+candidate is adopted only if, over the paired rounds against the present
+value, its average gain is at least WIN (4 %) AND stands T_NEEDED standard
+errors clear of zero, and its failure share is no worse. Otherwise the
+present value stays. Simulated with time-of-day drift and noisy minutes
+(_tmp/selftune_sim2.py): a value no better is adopted about 5 % of the time
+(and costs nothing - it is as fast), a worse one never, a real 10 % gain
+about two times in three per visit, and the weekly revisit catches the rest.
+Each adoption is logged with the numbers and can be undone from the page.
+
+WHAT IT NEVER DOES: change its own code, touch a decision about a library
+file, or go outside the bounds below. A value you set by hand while a trial
+runs ends that trial and your value stays. Switching the tuner off puts the
+present value back mid-trial.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import random
+import statistics
+import threading
+import time
+
+from .db import cursor, kv_get, kv_set
+
+KV_ON = "selftune.on"
+KV_STATE = "selftune.state"
+ROUNDS = 10                  # short windows, many of them: slow drift (time of day) averages out
+PRUNE_AFTER = 4              # after this round a candidate not ahead of the present value is dropped
+T_NEEDED = 2.0               # the gain must stand this many standard errors clear of nothing
+BUSY_MIN = 0.8                 # share of a window's minutes the queue must be busy
+WIN = 1.04                     # a candidate must be this much better (mean of round ratios)
+FAIL_SLACK = 0.02              # and fail no more than 2 points more often
+REST_BETWEEN_S = 1800          # between one setting and the next
+REVISIT_S = 7 * 86400          # every setting is looked at again after a week
+MAX_DISCARDS = 6               # this many idle windows in a row: give the setting up for now
+TICK_S = 60.0
+HISTORY_KEEP = 60
+
+KNOBS = [
+    {"key": "encode_workers", "label": "Encodes at once", "pool": "encode",
+     "lo": 2, "hi": 6, "warm": 10, "win": 50},
+    {"key": "vmaf_searches", "label": "Quality searches at once", "pool": "encode",
+     "lo": 1, "hi": 3, "warm": 10, "win": 50},
+    {"key": "subtiming_workers", "label": "Subtitle timing at once", "pool": "subtiming",
+     "lo": 2, "hi": 5, "warm": 3, "win": 25},
+]
+_BY_KEY = {k["key"]: k for k in KNOBS}
+_LOCK = threading.RLock()
+
+
+# ------------------------------------------------------------ the dials ----
+def _get(key: str) -> int:
+    if key == "vmaf_searches":
+        from . import vmaftarget
+        return int(vmaftarget.searches())
+    from . import workers
+    return int(getattr(workers.get(), key))
+
+
+def _set(key: str, v: int) -> None:
+    if key == "vmaf_searches":
+        from . import vmaftarget
+        vmaftarget.set_searches(int(v))
+        return
+    from . import workers
+    workers.set_one(key, int(v))
+
+
+# ------------------------------------------------------------ the state ----
+def enabled() -> bool:
+    return (kv_get(KV_ON) or "1") == "1"
+
+
+def _state() -> dict:
+    try:
+        s = json.loads(kv_get(KV_STATE) or "{}")
+    except (TypeError, ValueError):
+        s = {}
+    s.setdefault("phase", "rest")
+    s.setdefault("knob", 0)
+    s.setdefault("next_at", 0.0)
+    s.setdefault("history", [])
+    s.setdefault("visits", {})
+    s.setdefault("epochs", [])
+    return s
+
+
+def _save(s: dict) -> None:
+    s["history"] = s["history"][-HISTORY_KEEP:]
+    kv_set(KV_STATE, json.dumps(s, separators=(",", ":")))
+
+
+def _log(s: dict, knob: dict, frm, to, why: str, scores=None, undoable=False) -> None:
+    n = (max((h.get("id", 0) for h in s["history"]), default=0) + 1)
+    s["history"].append({"id": n, "at": time.time(), "key": knob["key"], "label": knob["label"],
+                         "from": frm, "to": to, "why": why, "scores": scores or {},
+                         "undoable": bool(undoable)})
+
+
+# ------------------------------------------------------------ measuring ----
+def _busy_now(pool: str, knob_key: str, expect: int, need: int) -> bool:
+    """Was this minute a fair test: the lane FULL, nothing holding it back.
+
+    QUEUED IS NOT READY. On the first live window (2026-12-02) the encode
+    queue held 83 jobs and one encode ran: the rest were waiting on their
+    prerequisites (precedence.py - listen, same-episode check). The slot
+    count was not the limit, so the minute says nothing about it. A minute
+    counts only with at least `need` jobs of the pool running - the lowest
+    value under test - so every candidate is judged where it can matter."""
+    from . import jobs, workers
+    try:
+        if jobs.PAUSED_REASON or pool in workers.paused() or jobs._SUSPENDED:
+            return False
+        if knob_key != "vmaf_searches" and jobs._capacity_now(pool) != expect:
+            return False                           # low-priority mode halved the lane
+        if knob_key == "vmaf_searches" and jobs._capacity_now(pool) != jobs._capacity(pool):
+            return False
+        running = sum(1 for w in list(jobs.RUNNING.values()) if w.pool == pool)
+        if running < need:
+            return False
+        now = time.time()
+        with cursor() as cur:
+            q = cur.execute("SELECT COUNT(*) n FROM jobs WHERE state='queued' AND COALESCE(pool, kind)=? "
+                            "AND COALESCE(not_before,0) <= ?", (pool, now)).fetchone()
+        return int(q["n"] or 0) > 0
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+_LASTPOS: dict = {}
+_HEIGHT: dict = {}
+_PRIMED: dict = {}
+
+
+def _sample(pool: str) -> float:
+    """Video advanced by the pool's running jobs since the last minute, in
+    1080p-equivalent seconds. LIVE, NOT FINISHED: counting finished jobs
+    swung 36 % window to window on the encode pool (a film finishing just
+    inside or just outside the window), which drowns any 5-10 % effect. An
+    encode counts only while ffmpeg is encoding - its search and its commit
+    add nothing, which is exactly the cost those settings trade against."""
+    from . import jobs
+    try:
+        ws = [w for w in list(jobs.RUNNING.values()) if w.pool == pool]
+    except Exception:                                            # noqa: BLE001
+        return 0.0
+    need = [w.job.file_id for w in ws if w.job.file_id and w.job.file_id not in _HEIGHT]
+    if need:
+        try:
+            with cursor() as cur:
+                for r in cur.execute("SELECT id, height, duration FROM files WHERE id IN (%s)"
+                                     % ",".join("?" * len(need)), need).fetchall():
+                    _HEIGHT[r["id"]] = (float(r["height"] or 0) or 1080.0, float(r["duration"] or 0))
+        except Exception:                                        # noqa: BLE001
+            pass
+    # A SHORT JOB FALLS BETWEEN TWO SAMPLES. A DVD episode encodes in under a
+    # minute, so a job is counted from 0 when first seen (not from wherever
+    # the first sample caught it), and when it leaves the encoding stage the
+    # stretch from the last sample to the end of the file is credited. The
+    # very first call after a start only takes positions: whatever was under
+    # way then is not this window's work.
+    total, seen = 0.0, set()
+    primed = _PRIMED.get(pool, False)
+    for w in ws:
+        h, fdur = _HEIGHT.get(w.job.file_id, (1080.0, 0.0))
+        wt = max(0.25, min(4.0, (h / 1080.0) ** 2))
+        if pool == "encode":
+            if w.stage != "encoding":
+                continue
+            key, pos = (w.job.id, "enc"), float(getattr(w, "_last_done", 0.0) or 0.0)
+            end = float(w.duration or 0) or fdur
+        else:
+            end = float(w.duration or 0) or fdur
+            if not end:
+                continue
+            key, pos = (w.job.id, "prog"), float(w.progress or 0) * end
+        seen.add(key)
+        prev = _LASTPOS.get(key)
+        last = prev[0] if prev else (0.0 if primed else pos)
+        _LASTPOS[key] = (pos, end, wt)
+        if pos > last:
+            total += (pos - last) * wt
+    for k in [k for k in _LASTPOS if k not in seen]:
+        pos, end, wt = _LASTPOS.pop(k)
+        if end and pos > 0:
+            total += max(0.0, end - pos) * wt
+    _PRIMED[pool] = True
+    if len(_HEIGHT) > 5000:
+        _HEIGHT.clear()
+    return total
+
+
+def _work(pool: str, t0: float, t1: float) -> dict:
+    """Jobs finished and failed by the pool in [t0, t1] (the failure guard)."""
+    work, n, failed = 0.0, 0, 0
+    with cursor() as cur:
+        rows = cur.execute(
+            "SELECT j.state, f.duration d, f.height h FROM jobs j LEFT JOIN files f ON f.id = j.file_id "
+            " WHERE j.finished_at > ? AND j.finished_at <= ? AND COALESCE(j.pool, j.kind) = ? "
+            "   AND j.state IN ('done','skipped','failed')", (t0, t1, pool)).fetchall()
+    for r in rows:
+        if r["state"] == "failed":
+            failed += 1
+            continue
+        d = float(r["d"] or 0) or 1800.0
+        h = float(r["h"] or 0) or 1080.0
+        work += d * max(0.25, min(4.0, (h / 1080.0) ** 2))
+        n += 1
+    return {"work": work, "jobs": n, "failed": failed}
+
+
+# ------------------------------------------------------------- the plan ----
+def _start_knob(s: dict, now: float) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    base = _get(knob["key"])
+    cands = sorted({max(knob["lo"], min(knob["hi"], base + d)) for d in (-1, 0, 1)})
+    if base not in cands:                       # set by hand outside the bounds: leave it alone
+        _log(s, knob, base, base, f"left alone - {base} is outside what the tuner tries "
+                                  f"({knob['lo']}-{knob['hi']})")
+        _next_knob(s, now)
+        return
+    s.update(phase="trial", base=base, cands=cands, round=1, order=_shuffled(cands),
+             epochs=[], discards=0, applied=None, cur=None)
+    _begin_epoch(s, now)
+
+
+def _shuffled(c: list) -> list:
+    o = list(c)
+    random.shuffle(o)
+    return o
+
+
+def _begin_epoch(s: dict, now: float) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    v = s["order"][0]
+    if _get(knob["key"]) != v:
+        _set(knob["key"], v)
+    s["applied"] = v
+    warm = knob["warm"] * 60
+    s["cur"] = {"value": v, "start": now, "warm_until": now + warm,
+                "end": now + warm + knob["win"] * 60, "busy": 0, "mins": 0}
+
+
+def _next_knob(s: dict, now: float) -> None:
+    s["knob"] = (s["knob"] + 1) % len(KNOBS)
+    s.update(phase="rest", cur=None, applied=None)
+    # after the last setting, a week; between two, half an hour
+    s["next_at"] = now + (REVISIT_S if s["knob"] == 0 else REST_BETWEEN_S)
+
+
+def _end_knob(s: dict, now: float, keep: int, why: str, scores: dict, adopted: bool) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    base = s["base"]
+    if _get(knob["key"]) != keep:
+        _set(knob["key"], keep)
+    _log(s, knob, base, keep, why, scores, undoable=adopted)
+    s["visits"][knob["key"]] = now
+    _next_knob(s, now)
+
+
+def _decide(s: dict, now: float) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    base = s["base"]
+    good = [e for e in s["epochs"] if e["kept"]]
+    by = {}
+    for e in good:
+        by.setdefault(e["value"], {})[e["round"]] = e
+
+    def rate(e):
+        return e["work"] / max(1, e["busy"])
+
+    def fail_share(v):
+        es = [e for e in good if e["value"] == v]
+        j = sum(e["jobs"] + e["failed"] for e in es)
+        return (sum(e["failed"] for e in es) / j) if j else 0.0
+
+    scores = {str(v): round(statistics.mean(rate(e) for e in rs.values()) / 60.0, 2) for v, rs in by.items()}
+    best, best_med = base, 1.0
+    for v, rs in by.items():
+        if v == base:
+            continue
+        logs = [math.log(rate(rs[r]) / rate(by[base][r])) for r in rs
+                if r in by.get(base, {}) and rate(by[base][r]) > 0 and rate(rs[r]) > 0]
+        if len(logs) < 6:
+            continue
+        mean = statistics.mean(logs)
+        se = statistics.stdev(logs) / math.sqrt(len(logs))
+        med = math.exp(mean)
+        if (med >= WIN and mean / max(se, 1e-9) >= T_NEEDED
+                and fail_share(v) <= fail_share(base) + FAIL_SLACK and med > best_med):
+            best, best_med = v, med
+    unit = "1080p-min of video per busy minute"
+    if best != base:
+        why = (f"{best} finished {round((best_med - 1) * 100)} % more work than {base} "
+               f"(average of {ROUNDS} paired rounds, {unit}) - adopted")
+        _end_knob(s, now, best, why, scores, adopted=True)
+    else:
+        why = (f"no other value was clearly better than {base} "
+               f"(needs {round((WIN - 1) * 100)} % and clear of the noise) - kept")
+        _end_knob(s, now, base, why, scores, adopted=False)
+
+
+def _prune(s: dict) -> None:
+    """Halfway: a candidate not ahead of the present value in the median of
+    the rounds so far is not going to make the bar - stop spending time on it."""
+    base = s["base"]
+    good = [e for e in s["epochs"] if e["kept"]]
+    bb = {e["round"]: e["work"] / max(1, e["busy"]) for e in good if e["value"] == base}
+    keep = [base]
+    for v in s["cands"]:
+        if v == base:
+            continue
+        rs = [math.log(e["work"] / max(1, e["busy"]) / bb[e["round"]]) for e in good
+              if e["value"] == v and bb.get(e["round"]) and e["work"] > 0]
+        if rs and statistics.mean(rs) > 0.0:
+            keep.append(v)
+    s["cands"] = sorted(keep)
+
+
+def _close_epoch(s: dict, now: float) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    c = s["cur"]
+    m = _work(knob["pool"], c["warm_until"], now)
+    m["work"] = float(c.get("work") or 0.0)
+    kept = c["mins"] > 0 and c["busy"] / c["mins"] >= BUSY_MIN
+    e = {"value": c["value"], "round": s["round"], "start": c["warm_until"], "end": now,
+         "busy": c["busy"], "mins": c["mins"], "kept": kept, **m}
+    s["epochs"].append(e)
+    if not kept:
+        s["discards"] = s.get("discards", 0) + 1
+        if s["discards"] >= MAX_DISCARDS:
+            _end_knob(s, now, s["base"], "the queue was not busy enough to measure - "
+                                         "kept the present value, will try again later", {}, False)
+            return
+        _begin_epoch(s, now)                    # same value again
+        return
+    s["discards"] = 0
+    # A CANDIDATE THAT BREAKS THINGS stops at once: three or more failures
+    # and over a fifth of its jobs.
+    if c["value"] != s["base"] and m["failed"] >= 3 and m["failed"] > 0.2 * (m["jobs"] + m["failed"]):
+        s["cands"] = [v for v in s["cands"] if v != c["value"]]
+        s["epochs"] = [x for x in s["epochs"] if x["value"] != c["value"]]
+        _log(s, knob, c["value"], s["base"], f"{c['value']} failed {m['failed']} of "
+                                             f"{m['jobs'] + m['failed']} jobs - dropped from the trial")
+    s["order"] = [v for v in s["order"][1:] if v in s["cands"]]
+    if not s["order"]:
+        if s["round"] >= ROUNDS or len(s["cands"]) < 2:
+            _decide(s, now)
+            return
+        if s["round"] == PRUNE_AFTER:
+            _prune(s)
+            if len(s["cands"]) < 2:
+                _decide(s, now)
+                return
+        s["round"] += 1
+        s["order"] = _shuffled(s["cands"])
+    _begin_epoch(s, now)
+
+
+def _tick() -> None:
+    with _LOCK:
+        _tick_locked()
+
+
+def _tick_locked() -> None:
+    s = _state()
+    now = time.time()
+    if not enabled():
+        return
+    if s["phase"] == "rest":
+        if now >= float(s.get("next_at") or 0):
+            _start_knob(s, now)
+            _save(s)
+        return
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    c = s.get("cur")
+    if not c:
+        _start_knob(s, now)
+        _save(s)
+        return
+    # YOUR HAND WINS. A value that is not the one the tuner set was set by a
+    # person: the trial ends there and that value stays.
+    have = _get(knob["key"])
+    if s.get("applied") is not None and have != s["applied"]:
+        _log(s, knob, s["applied"], have, f"you set {have} by hand - trial stopped, your value stays")
+        s["visits"][knob["key"]] = now
+        _next_knob(s, now)
+        _save(s)
+        return
+    adv = _sample(knob["pool"])
+    if now < c["warm_until"]:
+        return
+    c["mins"] += 1
+    # only a fair minute counts, its work and its minute both
+    # the lane must be full to the lowest value under test; for the search
+    # slots, enough encodes must be in flight for searches to compete
+    need = (min(_get("encode_workers"), max(s["cands"])) if knob["key"] == "vmaf_searches"
+            else min(s["cands"]))
+    if _busy_now(knob["pool"], knob["key"], c["value"], need):
+        c["busy"] += 1
+        c["work"] = float(c.get("work") or 0.0) + adv
+    if now >= c["end"]:
+        _close_epoch(s, now)
+    _save(s)
+
+
+def boot() -> None:
+    """After a restart the window in flight is started again (its jobs died)."""
+    s = _state()
+    if s["phase"] == "trial" and s.get("cur") and enabled():
+        _begin_epoch(s, time.time())
+        _save(s)
+
+
+async def watch() -> None:
+    await asyncio.sleep(90)
+    try:
+        await asyncio.to_thread(boot)
+    except Exception:                                            # noqa: BLE001
+        pass
+    while True:
+        try:
+            await asyncio.to_thread(_tick)
+        except Exception:                                        # noqa: BLE001
+            pass
+        await asyncio.sleep(TICK_S)
+
+
+# ---------------------------------------------------------- the buttons ----
+def set_on(on: bool) -> dict:
+    with _LOCK:
+        _set_on(on)
+    return status()
+
+
+def _set_on(on: bool) -> None:
+    s = _state()
+    kv_set(KV_ON, "1" if on else "0")
+    if not on and s["phase"] == "trial":
+        knob = KNOBS[s["knob"] % len(KNOBS)]
+        if s.get("base") is not None and _get(knob["key"]) != s["base"]:
+            _set(knob["key"], s["base"])
+        _log(s, knob, s.get("applied"), s.get("base"), "tuner switched off - present value put back")
+        s.update(phase="rest", cur=None, applied=None, next_at=time.time() + REST_BETWEEN_S)
+        _save(s)
+    elif on and s["phase"] == "rest":
+        s["next_at"] = min(float(s.get("next_at") or 0), time.time() + 120)
+        _save(s)
+
+
+def undo(hid: int) -> dict:
+    with _LOCK:
+        return _undo(hid)
+
+
+def _undo(hid: int) -> dict:
+    s = _state()
+    h = next((x for x in s["history"] if x.get("id") == hid), None)
+    if not h or not h.get("undoable"):
+        return {"ok": False, "message": "nothing to undo"}
+    knob = _BY_KEY.get(h["key"])
+    if not knob:
+        return {"ok": False, "message": "unknown setting"}
+    if s["phase"] == "trial" and KNOBS[s["knob"] % len(KNOBS)]["key"] == knob["key"]:
+        s.update(phase="rest", cur=None, applied=None, next_at=time.time() + REST_BETWEEN_S)
+    _set(knob["key"], int(h["from"]))
+    h["undoable"] = False
+    _log(s, knob, h["to"], h["from"], "undone from the page")
+    s["visits"][knob["key"]] = time.time()
+    _save(s)
+    return {"ok": True, "message": f"{knob['label']} back to {h['from']}"}
+
+
+def status() -> dict:
+    s = _state()
+    now = time.time()
+    on = enabled()
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    line = ""
+    if not on:
+        line = "Off. Settings stay as they are."
+    elif s["phase"] == "trial" and s.get("cur"):
+        c = s["cur"]
+        if now < c["warm_until"]:
+            prog = f"warming up, measuring from {time.strftime('%H:%M', time.localtime(c['warm_until']))}"
+        else:
+            prog = f"{c['busy']} of {c['mins']} minutes busy, window ends {time.strftime('%H:%M', time.localtime(c['end']))}"
+        line = (f"Trying {knob['label']} = {c['value']} (round {s['round']} of {ROUNDS}; "
+                f"your value {s['base']}; testing {', '.join(map(str, s['cands']))}) - {prog}.")
+    else:
+        nxt = KNOBS[s["knob"] % len(KNOBS)]
+        line = (f"Resting. Next: {nxt['label']} at "
+                f"{time.strftime('%a %H:%M', time.localtime(float(s.get('next_at') or now)))}.")
+    knobs = []
+    for k in KNOBS:
+        try:
+            v = _get(k["key"])
+        except Exception:                                        # noqa: BLE001
+            v = None
+        knobs.append({"key": k["key"], "label": k["label"], "value": v, "lo": k["lo"], "hi": k["hi"],
+                      "visited": s["visits"].get(k["key"])})
+    eps = []
+    if s["phase"] == "trial":
+        for e in s.get("epochs") or []:
+            eps.append({"value": e["value"], "round": e["round"], "kept": e["kept"],
+                        "busy": e["busy"], "mins": e["mins"], "jobs": e["jobs"], "failed": e["failed"],
+                        "rate": round(e["work"] / 60.0 / max(1, e["busy"]), 2)})
+    return {"on": on, "phase": s["phase"], "line": line, "knobs": knobs, "epochs": eps,
+            "history": list(reversed(s["history"]))[:20]}
