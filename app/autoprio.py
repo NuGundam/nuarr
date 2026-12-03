@@ -6,8 +6,8 @@ idea for the processor, the graphics card and memory: measure what everything
 that is NOT nuarr is using, and pick how much nuarr runs at once from that.
 
 WHAT IS MEASURED (only what is not nuarr's own):
-  cpu   the box's processor use minus nuarr's own tree, as a share of all
-        threads, averaged over the last 30 s
+  cpu   every process outside nuarr's tree, added up one by one, as a share
+        of all threads, averaged over the last 30 s
   gpu   the busiest engine (NVENC, NVDEC, CUDA, 3D) summed over every process
         outside nuarr's tree, from Windows' per-process GPU counters, averaged
         over the last 30 s. Ollama is left out: it is the model nuarr itself
@@ -98,9 +98,15 @@ def _gpu_other(latest: dict) -> tuple[float, bool]:
     if system._PDH.get("dead"):
         # No per-process counters: the card's figure is somebody else's only
         # while nuarr has no work on it at all - the header chip's own rule.
+        # nuarr's own encodes count as work on the card too: they are child
+        # processes with a GPU on their command line, not engines in this
+        # process, and leaving them out read the whole card - nuarr's own
+        # four encodes - as somebody else's 100 % (2026-12-03).
         g = latest.get("gpu") or {}
         try:
-            busy = any((w.get("n") or 0) > 0 for w in system._gpu_work() if w.get("device") == "gpu")
+            busy = any((w.get("n") or 0) > 0 for w in system._gpu_work() if w.get("device") == "gpu") \
+                or any(p.get("gpu") and not p.get("self")
+                       for p in ((latest.get("nuarr") or {}).get("proc_list") or []))
         except Exception:                                        # noqa: BLE001
             busy = True
         if busy:
@@ -121,7 +127,11 @@ def measure() -> dict:
     from . import system
     now = time.time()
     rows = [r for r in system._HIST[-int(WINDOW_S) - 5:] if now - float(r.get("at") or 0) <= WINDOW_S]
-    cpu = (sum(max(0.0, r["cpu_all"] - r["cpu"]) for r in rows) / len(rows)) if rows else 0.0
+    # Outside processes summed one by one (system.EXT_CPU) - "the box minus
+    # nuarr" charged nuarr's own short-lived tools to other programs. The
+    # subtraction stays only for rows from before the first per-process pass.
+    cpu = (sum((r["cpu_ext"] if r.get("cpu_ext") is not None
+                else max(0.0, r["cpu_all"] - r["cpu"])) for r in rows) / len(rows)) if rows else 0.0
     ram_free = 100.0 - ((sum(r["ram_all_pct"] for r in rows) / len(rows)) if rows else 0.0)
     g, seen = _gpu_other(system._LATEST or {})
     _GPU_RING.append((now, g))

@@ -56,6 +56,8 @@ def _hist_push(s: dict) -> None:
         "at": round(float(s.get("at") or time.time()), 1),
         "cpu": float(me.get("cpu_pct") or 0.0),
         "cpu_all": float(s.get("cpu_pct") or 0.0),
+        # outside nuarr, summed per process (None until the first pass)
+        "cpu_ext": (EXT_CPU["pct"] if time.time() - EXT_CPU["at"] < 30 else None),
         "ram_mb": float(me.get("ram_mb") or 0.0),
         "ram_all_pct": float(s.get("ram_pct") or 0.0),
         "procs": int(me.get("procs") or 0),
@@ -368,13 +370,32 @@ def gpu_by_pid() -> dict:
             win32pdh.CollectQueryData(_PDH["q"])     # a rate needs two reads
             _PDH["at"] = now
             return {}
-        win32pdh.CollectQueryData(_PDH["q"])
-        arr = win32pdh.GetFormattedCounterArray(_PDH["c"], win32pdh.PDH_FMT_DOUBLE)
     except Exception:                                    # noqa: BLE001
         # No counter set on this machine (no WDDM GPU, or a Server edition
         # with the counters unregistered): say nothing rather than guess.
         _PDH["dead"] = True
         return {}
+    try:
+        win32pdh.CollectQueryData(_PDH["q"])
+        arr = win32pdh.GetFormattedCounterArray(_PDH["c"], win32pdh.PDH_FMT_DOUBLE)
+        _PDH["fails"] = 0
+    except Exception:                                    # noqa: BLE001
+        # A READ THAT FAILS ONCE IS NOT A MISSING COUNTER. PDH answers "the
+        # returned data is not valid" for a read in which a process came or
+        # went - measured 2026-12-03, once in about twenty reads with encodes
+        # starting and finishing. This used to mark the counter dead for the
+        # life of the server, after which auto priority fell back to the
+        # WHOLE CARD's figure - nuarr's own encodes included - read it as
+        # "other programs are using 100 % of the graphics card" and held the
+        # queue at one job at a time, indefinitely. Keep the last good answer
+        # for a few seconds and try again; only a long run of failures with
+        # no good read in between means the counters are really gone.
+        _PDH["fails"] = _PDH.get("fails", 0) + 1
+        if _PDH["fails"] >= 30:
+            _PDH["dead"] = True
+            return {}
+        _PDH["at"] = now
+        return _PDH["data"] if now - _PDH.get("good_at", 0.0) < 10 else {}
     out: dict = {}
     for inst, v in arr.items():
         if not v or v <= 0:
@@ -386,7 +407,7 @@ def gpu_by_pid() -> dict:
         lab = _ENG_LABEL.get(t) or ("CUDA" if t.startswith("compute") else t)
         d = out.setdefault(int(m.group(1)), {})
         d[lab] = max(d.get(lab, 0.0), float(v))
-    _PDH.update(at=now, data=out)
+    _PDH.update(at=now, data=out, good_at=now)
     return out
 
 
@@ -798,6 +819,16 @@ def _cache_io() -> dict:
 _TOP_CACHE: tuple[float, list] = (0.0, [])
 _TOP_TTL = 6.0
 _ALL_PROCS: dict[int, psutil.Process] = {}
+# EVERYTHING ELSE'S PROCESSOR USE, ADDED UP PROCESS BY PROCESS (% of the box).
+# Auto priority used "the box minus nuarr's tree", and nuarr's tree is read
+# once a second - so every ffprobe, mkvextract and quality-search ffmpeg that
+# starts and ends between two reads was charged to "other programs". Measured
+# 2026-12-03: 23-41 % "outside" while the processes outside summed to 10-15 %,
+# which held the queue at a tier of low priority nobody else needed. Summing
+# the outside processes themselves cannot include nuarr's work by construction
+# (and a process seen only once is never counted, so short-lived ones of
+# nuarr's that slip past the tree are not either).
+EXT_CPU: dict = {"at": 0.0, "pct": None}
 
 
 def _top_external(own: set[int], limit: int = 6) -> list[dict]:
@@ -811,10 +842,12 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
     rows: list[dict] = []
     live = set()
     try:
-        for p in psutil.process_iter(["pid", "name"]):
+        for p in psutil.process_iter(["pid", "name", "ppid"]):
             pid = p.info["pid"]
             live.add(pid)
-            if pid in own or pid == 0:
+            # a child of nuarr's that started after the tree was read is still
+            # nuarr's (its parent is in the tree)
+            if pid in own or pid == 0 or p.info.get("ppid") in own:
                 continue
             tracked = _ALL_PROCS.get(pid)
             if tracked is None:
@@ -836,6 +869,8 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
         pass
     for pid in [q for q in _ALL_PROCS if q not in live]:
         _ALL_PROCS.pop(pid, None)
+    if rows:
+        EXT_CPU.update(at=now, pct=round(min(100.0, sum(r["cpu_pct"] for r in rows)), 1))
 
     # Group by NAME. Chrome and Plex both run a dozen processes each; a list of
     # twelve chrome.exe rows at 2% is noise, one at 24% is the answer.
