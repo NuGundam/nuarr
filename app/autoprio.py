@@ -17,9 +17,14 @@ WHAT IS MEASURED (only what is not nuarr's own):
 
 WHAT IT PICKS - the strictest tier any one of them asks for:
             other cpu   other gpu   ram free
-  half        >= 20 %     >= 25 %    < 10 %
-  two         >= 40 %     >= 50 %    <  6 %
-  one         >= 60 %     >= 75 %    <  3 %
+  half        >= 35 %     >= 25 %    < 10 %
+  two         >= 55 %     >= 50 %    <  6 %
+  one         >= 75 %     >= 75 %    <  3 %
+
+  The processor marks were 20/40/60 until 2026-12-03. Sonarr's own bursts
+  (RSS sync, refresh) reach about 28 % of this 20-thread box, and with a Plex
+  transcode on top about 45 %, so the queue kept dropping a tier for work
+  that leaves most of the box free. Erik asked for Sonarr not to throttle it.
 
 HOW IT MOVES - quick to give way, slow to take back, like the disk yield:
   tighter  as soon as the stricter tier has been asked for 15 s running; it
@@ -48,7 +53,7 @@ RELAX_S = 180.0
 RELAX_BAND = 0.8
 ORDER = ["", "half", "two", "one"]                # loosest to strictest
 #            cpu other, gpu other, ram free below
-MARKS = {"half": (20.0, 25.0, 10.0), "two": (40.0, 50.0, 6.0), "one": (60.0, 75.0, 3.0)}
+MARKS = {"half": (35.0, 25.0, 10.0), "two": (55.0, 50.0, 6.0), "one": (75.0, 75.0, 3.0)}
 NAMES = {"": "Normal", "half": "Half", "two": "Two", "one": "One"}
 _SKIP_GPU = ("ollama", "llama-server")
 
