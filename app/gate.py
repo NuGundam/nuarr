@@ -3725,9 +3725,18 @@ def check_low() -> Reason:
             a = autoprio.STATE
             head = "Auto - " + (r.detail[5:] if r.detail.startswith("On - ") else "every lane runs up to its count")
             gpu = f"{a['gpu']:.0f} %" if a.get("gpu_seen") else "not measurable while nuarr is on the card"
-            lines = [f"Chosen by auto mode: {a['why'] or 'measuring'}",
+            lines = [f"Chosen by auto mode: {a['why'] or 'measuring'}"
+                     + (f" - {a['who']}" if a.get("who") else ""),
                      f"Outside nuarr right now: processor {a['cpu']:.0f} %, graphics card {gpu}, "
                      f"memory free {a['ram_free']:.0f} %"]
+            # THE STEP-DOWN NAMES ITS CAUSE, and keeps naming it after the
+            # spike has passed - the tier outlives the load by minutes, and
+            # "one job at a time" beside "nothing else is asking" explained
+            # nothing (Erik, 2026-12-03).
+            if a.get("tier") and a.get("held_by"):
+                import time as _t
+                lines.append("Stepped down at " + _t.strftime("%H:%M", _t.localtime(a.get("held_at") or 0))
+                             + f" because {a['held_by']}")
             if a.get("tier") and a.get("relax_in"):
                 lines.append(f"Takes a tier back after {int(autoprio.RELAX_S // 60)} quiet minutes"
                              + (f" - {a['relax_in']} s to go" if a["relax_in"] < autoprio.RELAX_S else ""))

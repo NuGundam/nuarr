@@ -60,7 +60,10 @@ _SKIP_GPU = ("ollama", "llama-server")
 STATE: dict = {"on": False, "tier": "", "want": "", "why": "", "cause": "",
                "cpu": 0.0, "gpu": 0.0, "ram_free": 100.0, "gpu_seen": True,
                "tighten_since": 0.0, "relax_since": 0.0, "relax_in": 0, "at": 0.0,
-               "changed_at": 0.0}
+               "changed_at": 0.0,
+               # who is behind the figure now, and who the last step-down was for
+               "who": "", "held_by": "", "held_at": 0.0}
+_WHO: dict = {"gpu": []}
 _GPU_RING: list = []                              # (at, percent)
 _PNAME: dict = {}
 
@@ -119,6 +122,15 @@ def _gpu_other(latest: dict) -> tuple[float, bool]:
         return max(float(g.get("gpu_pct") or 0), float(g.get("encoder_pct") or 0),
                    float(g.get("decoder_pct") or 0)), True
     eng: dict = {}
+    names: dict = {}
+    for pid, d in by.items():
+        if pid in own or _pname(pid).startswith(_SKIP_GPU):
+            continue
+        if d:
+            names[_pname(pid) or f"pid {pid}"] = names.get(_pname(pid) or f"pid {pid}", 0.0) \
+                + max(float(v) for v in d.values())
+    _WHO["gpu"] = [(k, round(v, 1)) for k, v in
+                   sorted(names.items(), key=lambda kv: -kv[1])[:3] if v >= 2.0]
     for pid, d in by.items():
         if pid in own or _pname(pid).startswith(_SKIP_GPU):
             continue
@@ -146,6 +158,28 @@ def measure() -> dict:
     return {"cpu": round(cpu, 1), "gpu": round(gpu, 1), "ram_free": round(ram_free, 1), "gpu_seen": seen}
 
 
+def _short(name: str) -> str:
+    n = str(name or "?")
+    return n[:-4] if n.lower().endswith(".exe") else n
+
+
+def who(cause: str) -> str:
+    """The programs behind a figure, biggest first - 'Sonarr.Console 28 %,
+    Plex Transcoder 17 %'. '' when nothing stands out or it is not known."""
+    try:
+        from . import system
+        if cause == "processor":
+            return ", ".join(f"{_short(k)} {v:.0f} %" for k, v in (system.EXT_CPU.get("top") or []))
+        if cause == "graphics card":
+            return ", ".join(f"{_short(k)} {v:.0f} %" for k, v in _WHO["gpu"])
+        if cause == "memory":
+            return ", ".join(f"{_short(k)} {v / 1024:.1f} GB"
+                             for k, v in (system.EXT_CPU.get("top_ram") or []))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return ""
+
+
 def tier_for(m: dict, band: float = 1.0) -> tuple[str, str, str]:
     """(tier, cause, sentence) these figures ask for. band < 1 lowers every
     mark - used on the way back, so leaving a tier takes a clear margin."""
@@ -166,7 +200,7 @@ def step(m: dict, now: float | None = None) -> str | None:
     now = time.time() if now is None else now
     cur = STATE["tier"]
     want, cause, why = tier_for(m)
-    STATE.update(want=want, cause=cause, why=why, at=now, **m)
+    STATE.update(want=want, cause=cause, why=why, at=now, who=who(cause) if cause else "", **m)
     ci, wi = ORDER.index(cur), ORDER.index(want)
     if wi > ci:                                   # asked to give way
         STATE["relax_since"] = 0.0
@@ -174,7 +208,9 @@ def step(m: dict, now: float | None = None) -> str | None:
         if not STATE["tighten_since"]:
             STATE["tighten_since"] = now
         if now - STATE["tighten_since"] >= TIGHTEN_S:
-            STATE.update(tier=want, tighten_since=0.0, changed_at=now)
+            STATE.update(tier=want, tighten_since=0.0, changed_at=now,
+                         held_by=why + (f" ({STATE['who']})" if STATE["who"] else ""),
+                         held_at=now)
             return want
         return None
     STATE["tighten_since"] = 0.0
@@ -194,13 +230,16 @@ def step(m: dict, now: float | None = None) -> str | None:
     if now - STATE["relax_since"] >= RELAX_S:
         new = ORDER[ci - 1]
         STATE.update(tier=new, relax_since=0.0, changed_at=now, relax_in=0)
+        if not new:
+            STATE.update(held_by="", held_at=0.0)
         return new
     return None
 
 
 def status() -> dict:
     return {k: STATE[k] for k in ("on", "tier", "want", "why", "cause", "cpu", "gpu",
-                                  "ram_free", "gpu_seen", "relax_in", "at")} | {
+                                  "ram_free", "gpu_seen", "relax_in", "at",
+                                  "who", "held_by", "held_at")} | {
         "marks": MARKS, "relax_s": RELAX_S, "tighten_s": TIGHTEN_S}
 
 
@@ -222,6 +261,7 @@ async def watch() -> None:
                 if new is not None:
                     gate.set_low_tier(new)
                     joblog.log(f"auto priority: {NAMES[before]} -> {NAMES[new]} - {STATE['why']}"
+                               + (f" ({STATE['who']})" if STATE["who"] else "")
                                if ORDER.index(new) > ORDER.index(before) else
                                f"auto priority: {NAMES[before]} -> {NAMES[new]} - the machine has been "
                                f"quiet for {int(RELAX_S // 60)} minutes", "info")
@@ -229,7 +269,8 @@ async def watch() -> None:
                     gate.set_low_tier(STATE["tier"])      # somebody moved it underneath
             else:
                 want, cause, why = tier_for(m)
-                STATE.update(want=want, cause=cause, why=why, at=time.time(), **m)
+                STATE.update(want=want, cause=cause, why=why, at=time.time(),
+                             who=who(cause) if cause else "", **m)
         except Exception:                                        # noqa: BLE001
             pass
         await asyncio.sleep(TICK_S)

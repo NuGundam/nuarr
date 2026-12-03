@@ -870,7 +870,18 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
     for pid in [q for q in _ALL_PROCS if q not in live]:
         _ALL_PROCS.pop(pid, None)
     if rows:
-        EXT_CPU.update(at=now, pct=round(min(100.0, sum(r["cpu_pct"] for r in rows)), 1))
+        # ...AND WHO THEY ARE, so a step-down in auto priority can name the
+        # program instead of leaving it to be guessed afterwards.
+        _c: dict = {}
+        _m: dict = {}
+        for r in rows:
+            _c[r["name"]] = _c.get(r["name"], 0.0) + r["cpu_pct"]
+            _m[r["name"]] = _m.get(r["name"], 0.0) + r["ram_mb"]
+        EXT_CPU.update(at=now, pct=round(min(100.0, sum(r["cpu_pct"] for r in rows)), 1),
+                       top=[(k, round(v, 1)) for k, v in
+                            sorted(_c.items(), key=lambda kv: -kv[1])[:3] if v >= 2.0],
+                       top_ram=[(k, round(v)) for k, v in
+                                sorted(_m.items(), key=lambda kv: -kv[1])[:3]])
 
     # Group by NAME. Chrome and Plex both run a dozen processes each; a list of
     # twelve chrome.exe rows at 2% is noise, one at 24% is the answer.
