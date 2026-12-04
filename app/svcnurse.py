@@ -72,7 +72,9 @@ NO_WINDOW = 0x08000000
 # (POST /api/nurse/room -> room()).
 NUSENTRY_URL = "http://127.0.0.1:8790"
 RELIEF_HOLD_S = 600.0                   # keep new jobs held this long after Docker answers
-PRIORITY_EVERY_S = 15.0                 # standing below-normal sweep of nuarr's child processes
+PRIORITY_EVERY_S = 2.0                  # standing idle sweep of nuarr's child processes - 2 s
+                                        # since 2026-12-03: at 15 s most short ffmpeg runs lived out
+                                        # their whole life at normal priority before a sweep saw them
 
 STATE: dict = {"running": False, "at": 0.0, "checked": 0, "findings": [], "actions": [],
                "prowlarr": {}, "proxies": [], "docker": None, "indexers": {}, "stage": "",
@@ -200,9 +202,18 @@ def _nuarr_procs() -> list:
         return []
 
 def set_priority(level: str) -> int:
-    """'below' (standing) or 'idle' (while Docker is given room) on every
-    process nuarr started - ffmpeg, vship, the AI tools. nuarr's own process
-    keeps normal priority so the web UI and the job loop stay quick.
+    """'idle' (standing since 2026-12-03) or 'below' on every process nuarr
+    started - ffmpeg, vship, the AI tools. nuarr's own process keeps normal
+    priority so the web UI and the job loop stay quick.
+
+    IDLE IS NOW THE STANDING LEVEL (Erik, 2026-12-03: the box "bogs down"
+    once the queue runs its full counts). Idle class means Windows gives the
+    processor to anything else the moment it asks - the most real-time way
+    to step aside there is - and costs nothing while the box is quiet. The
+    old worry, an idle job starved outright, is covered by Windows itself:
+    the balance-set manager boosts any thread kept waiting ~4 s, so a job
+    slows to a crawl under a flat-out box but never stops. Longer spikes are
+    auto priority's to handle (it freezes jobs outright, then cuts lanes).
     Returns how many processes were changed."""
     import psutil
     want = psutil.IDLE_PRIORITY_CLASS if level == "idle" else psutil.BELOW_NORMAL_PRIORITY_CLASS
@@ -218,13 +229,70 @@ def set_priority(level: str) -> int:
     return n
 
 
+# BORN IDLE (2026-12-03). The sweep above only reaches a process that lives
+# long enough to be seen: a VMAF search starts dozens of ffmpeg / FFVship runs
+# of a few seconds each, and sampled live half of them were still at normal
+# priority. So the heavy tools are STARTED at idle - one flag on
+# CreateProcess, inherited by whatever they start in turn. Only these: the
+# small control tools (nvidia-smi, powershell, git, the arr helpers) keep
+# normal so the dashboard's own reads are never kept waiting.
+_IDLE_EXES = {"ffmpeg.exe", "ffprobe.exe", "ffvship.exe", "vship.exe", "mkvmerge.exe",
+              "mkvextract.exe", "mkvpropedit.exe", "dovi_tool.exe", "hdr10plus_tool.exe",
+              "mediainfo.exe", "ab-av1.exe", "whisper.exe", "whisper-faster.exe",
+              "faster-whisper-xxl.exe", "subtitleedit.exe", "tesseract.exe"}
+_PRIO_BITS = 0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000
+SPAWN_IDLE: dict = {"installed": False, "count": 0}
+
+
+def _spawn_is_heavy(args) -> bool:
+    try:
+        if isinstance(args, (str, bytes)):
+            a = args.decode() if isinstance(args, bytes) else args
+            a = a.strip()
+            first = a[1:a.index('"', 1)] if a.startswith('"') else a.split(" ", 1)[0]
+            rest = a
+        else:
+            lst = [str(x) for x in args]
+            first, rest = (lst[0] if lst else ""), " ".join(lst[1:4])
+        name = os.path.basename(first).lower()
+        if name and not name.endswith(".exe"):
+            name += ".exe"
+        if name in _IDLE_EXES:
+            return True
+        # nuarr's own worker scripts (submake / paddle / whisper workers)
+        if name in ("nuarr.exe", "python.exe", "pythonw.exe") and "-m app." in rest:
+            return True
+    except Exception:                                    # noqa: BLE001
+        pass
+    return False
+
+
+def install_spawn_priority() -> None:
+    if os.name != "nt" or SPAWN_IDLE["installed"]:
+        return
+    orig = subprocess.Popen.__init__
+
+    def _init(self, args, *a, **k):
+        try:
+            if not (int(k.get("creationflags") or 0) & _PRIO_BITS) and _spawn_is_heavy(args):
+                k["creationflags"] = int(k.get("creationflags") or 0) | 0x40   # IDLE_PRIORITY_CLASS
+                SPAWN_IDLE["count"] += 1
+        except Exception:                                # noqa: BLE001
+            pass
+        orig(self, args, *a, **k)
+
+    subprocess.Popen.__init__ = _init
+    SPAWN_IDLE["installed"] = True
+
+
 async def priority_loop() -> None:
-    """Standing rule: nuarr's worker processes run below normal, so Docker's
-    Windows side, Plex and the arrs win the CPU when it is contested. Idle
-    while a Docker relief is on."""
+    """Standing rule: nuarr's worker processes run at idle priority, so Docker's
+    Windows side, Plex, the arrs and the desktop win the CPU the moment they
+    want it (below normal until 2026-12-03)."""
+    install_spawn_priority()
     while True:
         try:
-            await asyncio.to_thread(set_priority, "idle" if hold_active().get("idle") else "below")
+            await asyncio.to_thread(set_priority, "idle")
         except Exception:                                # noqa: BLE001
             pass
         await asyncio.sleep(PRIORITY_EVERY_S)
@@ -242,7 +310,7 @@ def _hold(why: str, secs: float, idle: bool) -> None:
     since = HOLD.get("since") or now
     HOLD.clear()
     HOLD.update(since=since, until=now + secs, why=why, idle=idle)
-    set_priority("idle" if idle else "below")
+    set_priority("idle")
 
 
 def _settle(secs: float = RELIEF_HOLD_S, why: str = "") -> None:

@@ -828,6 +828,9 @@ class Worker:
     # its spindle is short of buffer. Shown on the card so a stopped
     # progress bar reads as a decision rather than as a stall.
     paused_for_viewer: bool = False
+    # True while auto priority has frozen it because other programs need the
+    # machine right now (_freeze_for_others).
+    paused_for_others: bool = False
     fps: float = 0.0
     speed: float = 0.0
     progress: float = 0.0          # 0..1
@@ -1141,7 +1144,8 @@ class Worker:
         if self.eta_s and self.stage == "encoding":
             return (round(self.eta_s), False)            # ffmpeg's own
         if getattr(self, "paused_for_viewer", False) \
-                or getattr(self, "paused_for_load", False):
+                or getattr(self, "paused_for_load", False) \
+                or getattr(self, "paused_for_others", False):
             return (None, False)
         try:
             p = float(self.progress or 0.0)
@@ -1431,7 +1435,9 @@ class Worker:
             # A frozen progress bar with no explanation reads as a hang, and
             # this one is deliberate - so it has to say so on the card.
             "paused_for_viewer": bool(getattr(self, "paused_for_viewer", False)),
-            "paused_for_load": bool(getattr(self, "paused_for_load", False)),
+            "paused_for_load": bool(getattr(self, "paused_for_load", False)
+                                    or getattr(self, "paused_for_others", False)),
+            "paused_for_others": bool(getattr(self, "paused_for_others", False)),
             "pace_factor": float(getattr(self, "pace_factor", 0.0) or 0.0),
             "pace_why": getattr(self, "pace_why", "") or "",
             # Only ffmpeg's OWN estimate while ffmpeg is running; ours from
@@ -4167,11 +4173,10 @@ def _set_io_priority(watched: set | None = None,
         except Exception:
             pass
         want_io = psutil.IOPRIO_VERYLOW if low else psutil.IOPRIO_NORMAL
-        # BELOW_NORMAL rather than IDLE: idle-class processes can be starved
-        # outright by anything at all, and a stalled encode holding a cache file
-        # open is worse than a slow one.
-        want_cpu = (psutil.BELOW_NORMAL_PRIORITY_CLASS if low
-                    else psutil.NORMAL_PRIORITY_CLASS)
+        # IDLE CPU EITHER WAY since 2026-12-03 (svcnurse.set_priority says
+        # why). This used to hand jobs back NORMAL here every second while a
+        # viewer was on, undoing the standing sweep - two loops fighting.
+        want_cpu = psutil.IDLE_PRIORITY_CLASS
         try:
             pr = psutil.Process(pid)
             # ffmpeg is the direct child here, but handlers run PowerShell which
@@ -4351,6 +4356,108 @@ def _suspend_for_viewers() -> None:
     _CAPPED.intersection_update(live_ids)
 
 
+# FROZEN FOR OTHER PROGRAMS (Erik, 2026-12-03: "actually pause processes
+# instead of just reducing the lanes"). Auto priority's lane cut only stops
+# NEW jobs; the ones running keep going until they finish, minutes later.
+# This freezes running jobs within seconds of other programs needing the
+# machine and thaws them ~10 s after it calms (autoprio.FREEZE decides).
+#   level 1  the newest half of the running jobs   level 2  all of them
+# Newest first: an old job is nearer its end and has more to lose.
+# The whole process tree is frozen (a worker's own ffmpeg too). Separate
+# bookkeeping from the viewer pause: NtSuspendProcess counts, so each side
+# undoes only its own suspend and the two cannot release each other.
+# A job is held at most autoprio.FREEZE_CAP_S, then runs again (at idle
+# priority, with the lane cut in force) until the episode ends.
+_FROZEN: dict[str, tuple[float, list]] = {}   # job id -> (since, pids frozen)
+_FROZEN_CAPPED: set[str] = set()
+
+
+def _thaw(jid: str, now: float, capped: bool, live: dict) -> None:
+    since, pids = _FROZEN.pop(jid, (now, []))
+    for pid in pids:
+        try:
+            psutil.Process(pid).resume()
+        except Exception:                                # noqa: BLE001
+            pass
+    w = live.get(jid)
+    if w is not None:
+        w.paused_for_others = False
+        joblog.log(f"resumed after {now - since:.0f}s - "
+                   + ("held the longest it may; it runs on at idle priority while auto "
+                      "priority keeps new jobs back" if capped else "other programs have calmed down"),
+                   "info", jid)
+
+
+def _freeze_for_others() -> None:
+    try:
+        from . import autoprio
+        lvl = int(autoprio.FREEZE.get("level") or 0)
+        why = autoprio.FREEZE.get("why") or "other programs need the machine"
+        cap = float(autoprio.FREEZE_CAP_S)
+    except Exception:                                    # noqa: BLE001
+        lvl, why, cap = 0, "", 300.0
+    now = time.time()
+    live = {}
+    for w in list(RUNNING.values()):
+        jid = getattr(getattr(w, "job", None), "id", "") or ""
+        if jid:
+            live[jid] = w
+    if not lvl:
+        _FROZEN_CAPPED.clear()
+    cand = [w for j, w in live.items()
+            if getattr(w, "proc", None) is not None or j in _FROZEN]
+    cand.sort(key=lambda w: float(getattr(w, "started_at", 0) or 0), reverse=True)
+    n = len(cand) if lvl >= 2 else ((len(cand) + 1) // 2 if lvl == 1 else 0)
+    want = {w.job.id for w in cand[:n]}
+    for jid in list(_FROZEN):
+        capped = now - _FROZEN[jid][0] > cap
+        if jid in want and not capped:
+            continue
+        if capped:
+            _FROZEN_CAPPED.add(jid)
+        _thaw(jid, now, capped, live)
+    for jid in want:
+        if jid in _FROZEN or jid in _FROZEN_CAPPED:
+            continue
+        w = live[jid]
+        proc = getattr(w, "proc", None)
+        try:
+            root = psutil.Process(proc.pid)
+            tree = [root] + root.children(recursive=True)
+        except Exception:                                # noqa: BLE001
+            continue
+        pids = []
+        for t in tree:
+            try:
+                t.suspend()
+                pids.append(t.pid)
+            except Exception:                            # noqa: BLE001
+                pass
+        if pids:
+            _FROZEN[jid] = (now, pids)
+            w.paused_for_others = True
+            joblog.log(f"paused - {why}", "info", jid)
+    _FROZEN_CAPPED.intersection_update(live)
+
+
+def _thaw_all() -> None:
+    """Never leave a frozen process behind when nuarr exits."""
+    for jid in list(_FROZEN):
+        for pid in _FROZEN.pop(jid, (0, []))[1]:
+            try:
+                psutil.Process(pid).resume()
+            except Exception:                            # noqa: BLE001
+                pass
+
+
+import atexit as _atexit                                 # noqa: E402
+_atexit.register(_thaw_all)
+
+
+def frozen_jobs() -> dict:
+    return {j: v[0] for j, v in _FROZEN.items()}
+
+
 def _buffer_hold_read() -> tuple[bool, str]:
     """The hold as last computed - no refresh, safe on the event loop."""
     try:
@@ -4519,6 +4626,11 @@ async def io_priority_watch() -> None:
             # buffer recovers - a suspended ffmpeg costs nothing but RAM.
             try:
                 await asyncio.to_thread(_suspend_for_viewers)
+            except Exception:                            # noqa: BLE001
+                pass
+            # ...AND FOR OTHER PROGRAMS, when auto priority says so.
+            try:
+                await asyncio.to_thread(_freeze_for_others)
             except Exception:                            # noqa: BLE001
                 pass
 
@@ -8696,7 +8808,9 @@ def _io_by_disk(workers: list["Worker"]) -> list[dict]:
             "elapsed_s": round(time.time() - w.started_at),
             "progress": round(w.progress or 0.0, 3),
             "paused_for_viewer": bool(getattr(w, "paused_for_viewer", False)),
-            "paused_for_load": bool(getattr(w, "paused_for_load", False)),
+            "paused_for_load": bool(getattr(w, "paused_for_load", False)
+                                    or getattr(w, "paused_for_others", False)),
+            "paused_for_others": bool(getattr(w, "paused_for_others", False)),
             "pace_factor": float(getattr(w, "pace_factor", 0.0) or 0.0),
             "pace_why": getattr(w, "pace_why", "") or "",
             "dest_disk": w.dest_disk, "stage_device": w.stage_device,

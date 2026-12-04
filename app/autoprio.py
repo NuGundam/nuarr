@@ -64,6 +64,20 @@ STATE: dict = {"on": False, "tier": "", "want": "", "why": "", "cause": "",
                # who is behind the figure now, and who the last step-down was for
                "who": "", "held_by": "", "held_at": 0.0}
 _WHO: dict = {"gpu": []}
+
+# REAL-TIME FREEZE (Erik, 2026-12-03). The tiers above move slowly on
+# purpose (30 s averages, 15 s to tighten, 3 min to relax) and only stop new
+# jobs. On top of them, every tick looks at the figures as they are NOW and
+# asks jobs._freeze_for_others to freeze running jobs:
+#   level 2 (all)          outside processor or graphics card at the "one" mark
+#   level 1 (newest half)  outside graphics card at the "two" mark, or
+#                          outside processor at the "two" mark with the box
+#                          itself at 90 %+ (with nuarr at idle priority,
+#                          busy-but-not-full costs the others nothing)
+# Up at once; back down after FREEZE_CALM_S under RELAX_BAND of the mark.
+FREEZE_CALM_S = 10.0
+FREEZE_CAP_S = 300.0
+FREEZE: dict = {"level": 0, "why": "", "since": 0.0, "calm_since": 0.0}
 _GPU_RING: list = []                              # (at, percent)
 _PNAME: dict = {}
 
@@ -236,11 +250,58 @@ def step(m: dict, now: float | None = None) -> str | None:
     return None
 
 
+def _freeze_level(band: float) -> tuple[int, str, str]:
+    from . import system
+    now = time.time()
+    ext = system.EXT_CPU
+    cpu = float(ext.get("pct") or 0.0) if now - float(ext.get("at") or 0) < 15 else 0.0
+    box = float((system._LATEST or {}).get("cpu_pct") or 0.0)
+    gpu = float(_GPU_RING[-1][1]) if _GPU_RING else 0.0
+    seen = bool(STATE.get("gpu_seen"))
+    c = f"other programs are using {cpu:.0f} % of the processor"
+    g = f"other programs are using {gpu:.0f} % of the graphics card"
+    if cpu >= MARKS["one"][0] * band:
+        return 2, c, "processor"
+    if seen and gpu >= MARKS["one"][1] * band:
+        return 2, g, "graphics card"
+    if seen and gpu >= MARKS["two"][1] * band:
+        return 1, g, "graphics card"
+    if cpu >= MARKS["two"][0] * band and box >= 90.0 * band:
+        return 1, c + f" and the machine is at {box:.0f} %", "processor"
+    return 0, "", ""
+
+
+def freeze_tick(now: float | None = None) -> None:
+    now = now or time.time()
+    if not STATE.get("on"):
+        FREEZE.update(level=0, why="", since=0.0, calm_since=0.0)
+        return
+    want, why, cause = _freeze_level(1.0)
+    cur = int(FREEZE["level"])
+    if want and want >= cur:
+        w = who(cause)
+        FREEZE.update(level=want, why=why + (f" ({w})" if w else ""), calm_since=0.0,
+                      since=FREEZE["since"] or now)
+        return
+    hold = _freeze_level(RELAX_BAND)[0]
+    if hold >= cur:
+        FREEZE["calm_since"] = 0.0
+        return
+    if not FREEZE["calm_since"]:
+        FREEZE["calm_since"] = now
+        return
+    if now - FREEZE["calm_since"] >= FREEZE_CALM_S:
+        new = max(want, hold)
+        FREEZE.update(level=new, calm_since=0.0, since=FREEZE["since"] if new else 0.0,
+                      why=FREEZE["why"] if new else "")
+
+
 def status() -> dict:
     return {k: STATE[k] for k in ("on", "tier", "want", "why", "cause", "cpu", "gpu",
                                   "ram_free", "gpu_seen", "relax_in", "at",
                                   "who", "held_by", "held_at")} | {
-        "marks": MARKS, "relax_s": RELAX_S, "tighten_s": TIGHTEN_S}
+        "marks": MARKS, "relax_s": RELAX_S, "tighten_s": TIGHTEN_S,
+        "freeze": dict(FREEZE), "freeze_cap_s": FREEZE_CAP_S}
 
 
 async def watch() -> None:
@@ -255,6 +316,12 @@ async def watch() -> None:
             on = enabled()
             STATE["on"] = on
             m = await asyncio.to_thread(measure)
+            was = int(FREEZE["level"])
+            freeze_tick()
+            if int(FREEZE["level"]) != was:
+                joblog.log((f"auto priority: freezing {'all running jobs' if FREEZE['level'] >= 2 else 'the newest half of the running jobs'}"
+                            f" - {FREEZE['why']}") if FREEZE["level"] else
+                           "auto priority: other programs have calmed down - frozen jobs run again", "info")
             if on:
                 before = STATE["tier"]
                 new = step(m)

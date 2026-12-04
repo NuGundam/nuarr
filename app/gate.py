@@ -3756,6 +3756,15 @@ def check_low() -> Reason:
             # spike has passed - the tier outlives the load by minutes, and
             # "one job at a time" beside "nothing else is asking" explained
             # nothing (Erik, 2026-12-03).
+            fz = autoprio.FREEZE
+            if fz.get("level"):
+                try:
+                    nfz = len(jobs_mod_frozen())
+                except Exception:                                # noqa: BLE001
+                    nfz = 0
+                lines.append(f"[[bad|**Paused {nfz} running job{'s' if nfz != 1 else ''} now**]] "
+                             f"because {fz.get('why') or 'other programs need the machine'}"
+                             f" - they run again 10 s after it calms (5 minutes at most)")
             if a.get("tier") and a.get("held_by"):
                 import time as _t
                 lines.append("[[warn|**Stepped down at "
@@ -3955,3 +3964,8 @@ async def status() -> GateStatus:
 
 async def is_open() -> bool:
     return (await status()).open
+
+
+def jobs_mod_frozen() -> dict:
+    from . import jobs as _j
+    return _j.frozen_jobs()

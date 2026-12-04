@@ -54,6 +54,11 @@ WIN = 1.04                     # a candidate must be this much better (mean of r
 FAIL_SLACK = 0.02              # and fail no more than 2 points more often
 REST_BETWEEN_S = 1800          # between one setting and the next
 REVISIT_S = 7 * 86400          # every setting is looked at again after a week
+# ...BUT ONE IT COULD NOT MEASURE IS TRIED AGAIN IN TWO HOURS (Erik,
+# 2026-12-03). "Not busy enough" says nothing about the setting - all three
+# gave up on 12-02/03 because auto priority was wrongly holding the queue at
+# one job - so waiting a week for it only loses the week.
+RETRY_STARVED_S = 2 * 3600
 MAX_DISCARDS = 6               # this many idle windows in a row: give the setting up for now
 TICK_S = 60.0
 HISTORY_KEEP = 60
@@ -104,6 +109,7 @@ def _state() -> dict:
     s.setdefault("history", [])
     s.setdefault("visits", {})
     s.setdefault("epochs", [])
+    s.setdefault("starved", [])
     return s
 
 
@@ -131,7 +137,7 @@ def _busy_now(pool: str, knob_key: str, expect: int, need: int) -> bool:
     value under test - so every candidate is judged where it can matter."""
     from . import jobs, workers
     try:
-        if jobs.PAUSED_REASON or pool in workers.paused() or jobs._SUSPENDED:
+        if jobs.PAUSED_REASON or pool in workers.paused() or jobs._SUSPENDED or jobs._FROZEN:
             return False
         if knob_key != "vmaf_searches" and jobs._capacity_now(pool) != expect:
             return False                           # low-priority mode halved the lane
@@ -233,6 +239,13 @@ def _work(pool: str, t0: float, t1: float) -> dict:
 
 # ------------------------------------------------------------- the plan ----
 def _start_knob(s: dict, now: float) -> None:
+    # A RETRY PASS only revisits the settings that could not be measured;
+    # the ones that were measured keep their week.
+    if s.get("retry_only") and s.get("starved"):
+        for _ in range(len(KNOBS)):
+            if KNOBS[s["knob"] % len(KNOBS)]["key"] in s["starved"]:
+                break
+            s["knob"] = (s["knob"] + 1) % len(KNOBS)
     knob = KNOBS[s["knob"] % len(KNOBS)]
     base = _get(knob["key"])
     cands = sorted({max(knob["lo"], min(knob["hi"], base + d)) for d in (-1, 0, 1)})
@@ -266,13 +279,30 @@ def _begin_epoch(s: dict, now: float) -> None:
 def _next_knob(s: dict, now: float) -> None:
     s["knob"] = (s["knob"] + 1) % len(KNOBS)
     s.update(phase="rest", cur=None, applied=None)
-    # after the last setting, a week; between two, half an hour
-    s["next_at"] = now + (REVISIT_S if s["knob"] == 0 else REST_BETWEEN_S)
+    starved = s.get("starved") or []
+    if s.get("retry_only") and starved:
+        # still on a retry pass: on to the next unmeasured one, if any is left
+        later = [i for i in range(s["knob"], len(KNOBS)) if KNOBS[i]["key"] in starved]
+        if later and s["knob"] != 0:
+            s["knob"] = later[0]
+            s["next_at"] = now + REST_BETWEEN_S
+            return
+        s["knob"] = 0
+    if s["knob"] == 0:
+        # after the last setting: a week - or two hours when one of them could
+        # not be measured, and then only that one is tried
+        s["retry_only"] = bool(starved)
+        s["next_at"] = now + (RETRY_STARVED_S if starved else REVISIT_S)
+    else:
+        s["next_at"] = now + REST_BETWEEN_S
 
 
-def _end_knob(s: dict, now: float, keep: int, why: str, scores: dict, adopted: bool) -> None:
+def _end_knob(s: dict, now: float, keep: int, why: str, scores: dict, adopted: bool,
+              starved: bool = False) -> None:
     knob = KNOBS[s["knob"] % len(KNOBS)]
     base = s["base"]
+    st = [k for k in (s.get("starved") or []) if k != knob["key"]]
+    s["starved"] = st + ([knob["key"]] if starved else [])
     if _get(knob["key"]) != keep:
         _set(knob["key"], keep)
     _log(s, knob, base, keep, why, scores, undoable=adopted)
@@ -352,7 +382,8 @@ def _close_epoch(s: dict, now: float) -> None:
         s["discards"] = s.get("discards", 0) + 1
         if s["discards"] >= MAX_DISCARDS:
             _end_knob(s, now, s["base"], "the queue was not busy enough to measure - "
-                                         "kept the present value, will try again later", {}, False)
+                                         "kept the present value, will try again in two hours",
+                      {}, False, starved=True)
             return
         _begin_epoch(s, now)                    # same value again
         return
@@ -429,6 +460,21 @@ def _tick_locked() -> None:
 def boot() -> None:
     """After a restart the window in flight is started again (its jobs died)."""
     s = _state()
+    # ONE-OFF CARRY-OVER (2026-12-03): a state saved before RETRY_STARVED_S
+    # existed has no "starved" list. Work it out from the history, and bring a
+    # week-long rest forward to the two-hour retry.
+    if "starved_seeded" not in s:
+        last = {}
+        for h in s["history"]:
+            last[h.get("key")] = h.get("why") or ""
+        s["starved"] = [k["key"] for k in KNOBS
+                        if last.get(k["key"], "").startswith("the queue was not busy enough")]
+        s["starved_seeded"] = True
+        if s["starved"] and s["phase"] == "rest":
+            s["retry_only"] = True
+            s["knob"] = 0
+            s["next_at"] = min(float(s.get("next_at") or 0), time.time() + 600)
+        _save(s)
     if s["phase"] == "trial" and s.get("cur") and enabled():
         _begin_epoch(s, time.time())
         _save(s)
@@ -511,7 +557,15 @@ def status() -> dict:
                 f"your value {s['base']}; testing {', '.join(map(str, s['cands']))}) - {prog}.")
     else:
         nxt = KNOBS[s["knob"] % len(KNOBS)]
-        line = (f"Resting. Next: {nxt['label']} at "
+        if s.get("retry_only") and s.get("starved"):
+            for i in range(len(KNOBS)):
+                k = KNOBS[(s["knob"] + i) % len(KNOBS)]
+                if k["key"] in s["starved"]:
+                    nxt = k
+                    break
+        line = (f"Resting. Next: {nxt['label']}"
+                + (" (again - it could not be measured last time)"
+                   if nxt["key"] in (s.get("starved") or []) else "") + " at "
                 f"{time.strftime('%a %H:%M', time.localtime(float(s.get('next_at') or now)))}.")
     knobs = []
     for k in KNOBS:

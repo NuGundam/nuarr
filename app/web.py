@@ -20737,7 +20737,7 @@ function jpopHtml(disk){
   const jd=(e&&e.jobs_detail)||[];
   if(!jd.length) return `<div class="tpop-h">${esc(disk)} <span class="dim">— Nuarr</span></div>`
     + `<div class="dim">nothing of Nuarr's on this disk right now — no queued job and no background fixer</div>`;
-  const stage=w=>w.paused_for_viewer?'paused for viewer':w.paused_for_load?'paused for disk load':(w.stage||'starting');
+  const stage=w=>w.paused_for_viewer?'paused for viewer':w.paused_for_others?'paused - other programs busy':w.paused_for_load?'paused for disk load':(w.stage||'starting');
   const held=w=>w.paused_for_viewer||w.paused_for_load||/^waiting/.test(w.stage||'');
   // WHAT IS ON THIS SPINDLE, IN NUARR'S NAME. Queue jobs and background
   // fixers are both ours and are counted together - the split is said out
@@ -21071,7 +21071,7 @@ guess.">looks like data moving</span>${other.slice(0,3).map(m=>pair(m,'')).join(
       // every job here is held), and the hover lists each job by name with
       // its stage and how long it has been in it.
       const jd = (a && a.jobs_detail) || [];
-      const stWord = w => w.paused_for_viewer ? 'paused for viewer' : w.paused_for_load ? 'paused for disk load'
+      const stWord = w => w.paused_for_viewer ? 'paused for viewer' : w.paused_for_others ? 'paused - other programs busy' : w.paused_for_load ? 'paused for disk load'
         // NOT A QUEUE JOB, AND NOT SOMEBODY ELSE EITHER. A background fixer
         // has a stage and a percentage like everything else here; it simply
         // never went through the queue, which is a fact about how it was
