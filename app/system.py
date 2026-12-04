@@ -830,6 +830,30 @@ _ALL_PROCS: dict[int, psutil.Process] = {}
 # nuarr's that slip past the tree are not either).
 EXT_CPU: dict = {"at": 0.0, "pct": None}
 
+# OUTSIDE, BUT NOT A REASON TO STEP ASIDE (Erik, 2026-12-03).
+#   llama-server / ollama   the model nuarr itself asks (the Qwen-VL reader) -
+#                           already left out of the graphics card figure
+#   Plex analysis           Plex Media Scanner and Plex Media Fingerprinter
+#                           (intro / credits detection, loudness, thumbnails)
+#                           and any Plex Transcoder THEY started - decoding for
+#                           that analysis. Checked 2026-12-03: the scanner was
+#                           running "--log-file-suffix Credits" with nobody
+#                           watching. A transcode for a viewer is started by
+#                           Plex Media Server itself, so it still counts (and
+#                           viewers are protected by the Plex checks anyway).
+_EXT_SKIP_NAME = {"llama-server.exe": "nuarr's model", "ollama.exe": "nuarr's model",
+                  "ollama app.exe": "nuarr's model",
+                  "plex media scanner.exe": "Plex analysis",
+                  "plex media fingerprinter.exe": "Plex analysis"}
+_EXT_SKIP_CHILD = {("plex transcoder.exe", "plex media scanner.exe"): "Plex analysis",
+                   ("plex transcoder.exe", "plex media fingerprinter.exe"): "Plex analysis"}
+
+
+def _ext_skip(name: str, parent: str) -> str:
+    """Why this outside process is not counted, or '' when it is."""
+    n = (name or "").lower()
+    return _EXT_SKIP_NAME.get(n) or _EXT_SKIP_CHILD.get((n, (parent or "").lower()), "")
+
 
 def _top_external(own: set[int], limit: int = 6) -> list[dict]:
     """Heaviest processes that are NOT part of nuarr's own tree."""
@@ -841,10 +865,12 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
     cores = psutil.cpu_count(logical=True) or 1
     rows: list[dict] = []
     live = set()
+    pname: dict = {}
     try:
         for p in psutil.process_iter(["pid", "name", "ppid"]):
             pid = p.info["pid"]
             live.add(pid)
+            pname[pid] = p.info.get("name") or ""
             # a child of nuarr's that started after the tree was read is still
             # nuarr's (its parent is in the tree)
             if pid in own or pid == 0 or p.info.get("ppid") in own:
@@ -863,6 +889,7 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
             except psutil.Error:
                 continue
             rows.append({"pid": pid, "name": p.info.get("name") or "?",
+                         "ppid": p.info.get("ppid") or 0,
                          "cpu_pct": round(cpu, 1),
                          "ram_mb": round(rss / 1024 ** 2, 1)})
     except Exception:
@@ -874,10 +901,19 @@ def _top_external(own: set[int], limit: int = 6) -> list[dict]:
         # program instead of leaving it to be guessed afterwards.
         _c: dict = {}
         _m: dict = {}
+        _skip: dict = {}
+        counted = 0.0
         for r in rows:
-            _c[r["name"]] = _c.get(r["name"], 0.0) + r["cpu_pct"]
             _m[r["name"]] = _m.get(r["name"], 0.0) + r["ram_mb"]
-        EXT_CPU.update(at=now, pct=round(min(100.0, sum(r["cpu_pct"] for r in rows)), 1),
+            why = _ext_skip(r["name"], pname.get(r["ppid"], ""))
+            if why:
+                _skip[why] = _skip.get(why, 0.0) + r["cpu_pct"]
+                continue
+            counted += r["cpu_pct"]
+            _c[r["name"]] = _c.get(r["name"], 0.0) + r["cpu_pct"]
+        EXT_CPU.update(at=now, pct=round(min(100.0, counted), 1),
+                       skipped=[(k, round(v, 1)) for k, v in
+                                sorted(_skip.items(), key=lambda kv: -kv[1]) if v >= 1.0],
                        top=[(k, round(v, 1)) for k, v in
                             sorted(_c.items(), key=lambda kv: -kv[1])[:3] if v >= 2.0],
                        top_ram=[(k, round(v)) for k, v in

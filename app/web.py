@@ -17567,6 +17567,8 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .gtab tr.grow-hold{background:rgba(210,153,34,.045)}
 .gdet{font-size:13px;color:var(--fg)}
 .gx{font-size:11.5px;color:var(--dim);margin-top:3px;line-height:1.5}
+.gxk{color:var(--fg);font-weight:600}
+.gx-ok{color:var(--ok);font-weight:600}.gx-warn{color:var(--warn);font-weight:600}.gx-bad{color:var(--bad);font-weight:600}
 .gscope{margin-left:8px;font-size:10px;text-transform:uppercase;
         letter-spacing:.5px;color:var(--warn);border:1px solid #4a3a12;
         border-radius:9px;padding:0 6px;vertical-align:1px}
@@ -31676,12 +31678,14 @@ async function loadGate(){
       // that holds everything would be noise.
       const scope = (r.blocked && r.pools)
         ? `<span class="gscope">${esc(r.scope)}</span>` : '';
-      const extra = (r.extra||[]).map(x=>`<div class="gx">${esc(x)}</div>`).join('');
+      const extra = (r.extra||[]).map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('');
       return `<tr class="${r.blocked?'grow-hold':''}">
       <td class="gname"><span class="pill ${cls}" title="${esc(tip)}"
         ><span class="gdot"></span>${esc(r.label||r.name)}</span></td>
       <td class="wrap">
-        <div class="gdet">${esc(r.detail||'')}${scope}${
+        <div class="gdet">${r.name==='low priority'
+          ? `<span class="gx-${/every lane runs up to its count/.test(r.detail||'')?'ok':'warn'}">${esc(r.detail||'')}</span>`
+          : esc(r.detail||'')}${scope}${
           r.error?' <span class="err">'+esc(r.error)+'</span>':''}</div>
         ${extra}</td>
     </tr>`;}).join('');
@@ -31693,6 +31697,15 @@ async function loadGate(){
   _lowAuto = g.low_auto||null;
   paintGateQuick(g.toggles||{});
   sizeGateCfg();
+}
+
+// A gate line may carry **bold** and [[ok|...]] / [[warn|...]] / [[bad|...]]
+// colour (the Low Priority row does). Escaped FIRST, so nothing a check
+// writes can become markup by accident - esc() leaves * [ ] | alone.
+function gxFmt(s){
+  return esc(s)
+    .replace(/\[\[(ok|warn|bad)\|(.*?)\]\]/g,'<span class="gx-$1">$2</span>')
+    .replace(/\*\*(.+?)\*\*/g,'<b class="gxk">$1</b>');
 }
 
 // sizeGateCfg() USED TO LIVE HERE and is deliberately gone.

@@ -3723,20 +3723,44 @@ def check_low() -> Reason:
         from . import autoprio
         if autoprio.enabled():
             a = autoprio.STATE
-            head = "Auto - " + (r.detail[5:] if r.detail.startswith("On - ") else "every lane runs up to its count")
-            gpu = f"{a['gpu']:.0f} %" if a.get("gpu_seen") else "not measurable while nuarr is on the card"
-            lines = [f"Chosen by auto mode: {a['why'] or 'measuring'}"
-                     + (f" - {a['who']}" if a.get("who") else ""),
-                     f"Outside nuarr right now: processor {a['cpu']:.0f} %, graphics card {gpu}, "
-                     f"memory free {a['ram_free']:.0f} %"]
+            # MARKED UP FOR THE PAGE (Erik, 2026-12-03: "add bold and colour so
+            # it is easier to read"): **bold** and [[ok|...]] / [[warn|...]] /
+            # [[bad|...]] colour, turned into HTML by gxFmt() after escaping.
+            # Each figure is coloured against its own marks - green under the
+            # first step-down, amber from there, red at "one job at a time".
+            def _lvl(v, lo, hi, inverse=False):
+                if inverse:
+                    return "bad" if v < hi else ("warn" if v < lo else "ok")
+                return "bad" if v >= hi else ("warn" if v >= lo else "ok")
+            M = autoprio.MARKS
+            full = not r.detail.startswith("On - ")
+            head = "Auto - " + (r.detail[5:] if not full else "every lane runs up to its count")
+            cpu_s = f"[[{_lvl(a['cpu'], M['half'][0], M['one'][0])}|processor {a['cpu']:.0f} %]]"
+            gpu_s = (f"[[{_lvl(a['gpu'], M['half'][1], M['one'][1])}|graphics card {a['gpu']:.0f} %]]"
+                     if a.get("gpu_seen") else "graphics card not measurable while nuarr is on the card")
+            ram_s = f"[[{_lvl(a['ram_free'], M['half'][2], M['one'][2], True)}|memory free {a['ram_free']:.0f} %]]"
+            why = a['why'] or 'measuring'
+            lines = ["**Chosen by auto mode:** "
+                     + (f"[[ok|{why}]]" if not a.get("want") else f"[[warn|{why}]]")
+                     + (f" - **{a['who']}**" if a.get("who") else ""),
+                     f"**Outside nuarr right now:** {cpu_s}, {gpu_s}, {ram_s}"]
+            try:
+                from . import system as _sys
+                sk = _sys.EXT_CPU.get("skipped") or []
+                if sk:
+                    lines.append("**Not counted:** " + ", ".join(f"{k} {v:.0f} %" for k, v in sk)
+                                 + " of the processor")
+            except Exception:                                    # noqa: BLE001
+                pass
             # THE STEP-DOWN NAMES ITS CAUSE, and keeps naming it after the
             # spike has passed - the tier outlives the load by minutes, and
             # "one job at a time" beside "nothing else is asking" explained
             # nothing (Erik, 2026-12-03).
             if a.get("tier") and a.get("held_by"):
                 import time as _t
-                lines.append("Stepped down at " + _t.strftime("%H:%M", _t.localtime(a.get("held_at") or 0))
-                             + f" because {a['held_by']}")
+                lines.append("[[warn|**Stepped down at "
+                             + _t.strftime("%H:%M", _t.localtime(a.get("held_at") or 0))
+                             + f"**]] because {a['held_by']}")
             if a.get("tier") and a.get("relax_in"):
                 lines.append(f"Takes a tier back after {int(autoprio.RELAX_S // 60)} quiet minutes"
                              + (f" - {a['relax_in']} s to go" if a["relax_in"] < autoprio.RELAX_S else ""))
