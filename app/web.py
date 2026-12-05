@@ -17651,6 +17651,8 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .pxmeta>.pxstop{flex:0 0 auto}
 /* the name gives way first; the two pills only once it is down to nothing */
 .pxmeta>.pill{flex-shrink:1}.pxmeta>b{flex-shrink:20}
+/* the viewer's name heads the device line (moved out of the pill row 12-05) */
+.pxwho{color:var(--fg,#e6edf3);font-weight:600}
 .pxempty{display:none}
 .pxproc{cursor:pointer}
 .pxprocmore{font-size:10px;color:var(--acc);border-bottom:1px dotted var(--acc);margin-left:4px;white-space:nowrap}
@@ -35410,7 +35412,6 @@ function pxRender(ss){
           ${st==='buffering' ? '<span class="pill p-bad pxbuf">buffering</span>'
             : st==='paused'  ? '<span class="pill p-warn">paused</span>'
                              : '<span class="pill p-ok pxlive">playing</span>'}
-          <b>${esc(s.user||'?')}</b>
           ${s.key?`<button class="rmb pxstop" onclick="pxStop(event,'${esc(s.key)}','${esc((s.user||'?').replace(/'/g,''))}')"
              title="Stop this playback. Plex shows the viewer the message you give.">&#9632; Stop</button>`:''}
         </div>
@@ -35419,7 +35420,10 @@ function pxRender(ss){
              not on its neighbour, and nothing below lined up between the two.
              Three fixed lines now - verdict, device, where it reads from -
              present on every card whether or not they have anything to say. -->
-        <div class="dim pxsub" data-al="h:dev">${esc(s.player||s.product||'unknown device')}</div>
+        <!-- THE VIEWER'S NAME LEADS THE DEVICE LINE. In the pill row it was the
+             first thing squeezed ("Nutron ...") on every narrow card; here it
+             has the whole width, and who + on what read as one fact. -->
+        <div class="dim pxsub" data-al="h:dev" title="${esc((s.user||'?')+' · '+(s.player||s.product||'unknown device'))}"><b class="pxwho">${esc(s.user||'?')}</b> · ${esc(s.player||s.product||'unknown device')}</div>
         <div class="dim pxsub" data-al="h:where">${bits.join(' \u00b7 ')||'&nbsp;'}</div>
         <div class="pxsub pxlead" data-al="h:lead"></div>
         ${open?pxDetail(s):''}
