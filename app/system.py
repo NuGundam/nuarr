@@ -411,6 +411,40 @@ def gpu_by_pid() -> dict:
     return out
 
 
+# HYPER-V MACHINES HOLD MEMORY NO PROCESS SHOWS (2026-12-05). The VMs (Home
+# Assistant, NU-Docker, NuCast) held ~32 GB that is invisible in any process's
+# working set, so a memory step-down named "Sonarr.Console 1.2 GB" while the
+# real holders went unnamed. Windows counts each VM's pages in
+# "Hyper-V VM Vid Partition(<vm>)\Physical Pages Allocated" (4 KB pages).
+_VMPDH: dict = {"q": None, "c": None, "at": 0.0, "data": [], "dead": False}
+
+
+def vm_memory() -> list:
+    """[(vm name, MB held)] biggest first, refreshed at most every 30 s; [] when
+    Hyper-V's counters are not there."""
+    now = time.time()
+    if _VMPDH["dead"] or now - _VMPDH["at"] < 30.0:
+        return _VMPDH["data"]
+    _VMPDH["at"] = now
+    try:
+        import win32pdh
+        if _VMPDH["q"] is None:
+            _VMPDH["q"] = win32pdh.OpenQuery()
+            _VMPDH["c"] = win32pdh.AddEnglishCounter(
+                _VMPDH["q"], r"\Hyper-V VM Vid Partition(*)\Physical Pages Allocated")
+        win32pdh.CollectQueryData(_VMPDH["q"])
+        arr = win32pdh.GetFormattedCounterArray(_VMPDH["c"], win32pdh.PDH_FMT_DOUBLE)
+    except Exception:                                    # noqa: BLE001
+        _VMPDH["fails"] = _VMPDH.get("fails", 0) + 1
+        if _VMPDH["fails"] >= 10 and not _VMPDH["data"]:
+            _VMPDH["dead"] = True                        # no Hyper-V here
+        return _VMPDH["data"]
+    _VMPDH["fails"] = 0
+    _VMPDH["data"] = sorted(((k, round(v * 4096 / 2**20)) for k, v in arr.items()
+                             if k != "_Total" and v and v > 0), key=lambda kv: -kv[1])
+    return _VMPDH["data"]
+
+
 def _gpu_of(cmd: list) -> str:
     """Which GPU engine this command was asked to use, from its own arguments."""
     jl = " ".join(cmd or []).lower()

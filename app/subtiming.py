@@ -308,22 +308,25 @@ def _measure(path: str, tracks: str = "", check_only: bool = False, words_always
     errs = []
 
     def _err():
-        for ln in p.stderr:
-            if ln.startswith("PROG "):
-                try:
-                    i, n = ln.split()[1].split("/")
-                    st["pct"] = base + span * int(i) / max(1, int(n))
-                    if ln.count(" ") >= 2:
-                        # WHICH METHOD IS RUNNING is in the worker's own words
-                        # (method 1 / 2 / 3); the same passes run again to test
-                        # a rebuilt file, and say so.
-                        st["stage"] = (("checking the result \u00b7 " if (check_only or words_always) else "")
-                                       + ln.split(" ", 2)[2].strip())
-                except Exception:                                # noqa: BLE001
-                    pass
-            else:
-                errs.append(ln)
-                del errs[:-20]
+        try:
+            for ln in p.stderr:
+                if ln.startswith("PROG "):
+                    try:
+                        i, n = ln.split()[1].split("/")
+                        st["pct"] = base + span * int(i) / max(1, int(n))
+                        if ln.count(" ") >= 2:
+                            # WHICH METHOD IS RUNNING is in the worker's own words
+                            # (method 1 / 2 / 3); the same passes run again to test
+                            # a rebuilt file, and say so.
+                            st["stage"] = (("checking the result \u00b7 " if (check_only or words_always) else "")
+                                           + ln.split(" ", 2)[2].strip())
+                    except Exception:                                # noqa: BLE001
+                        pass
+                else:
+                    errs.append(ln)
+                    del errs[:-20]
+        except (ValueError, OSError):    # pipe closed under us (worker killed): nothing more to read
+            pass
     th = threading.Thread(target=_err, daemon=True)
     th.start()
     out = ""
@@ -369,23 +372,40 @@ def _retime(path: str, ords: list) -> dict:
         _out.set_pid(key, p.pid)
 
         def _err():
-            for ln in p.stderr:
-                if ln.startswith("PROG "):
-                    try:
-                        i, n = ln.split()[1].split("/")
-                        st["pct"] = 36.0 + 40.0 * int(i) / max(1, int(n))
-                        st["stage"] = ln.split(" ", 2)[2].strip() if len(ln.split(" ", 2)) > 2 \
-                            else "method 3 · hearing every word"
-                    except Exception:                            # noqa: BLE001
-                        pass
+            try:
+                for ln in p.stderr:
+                    if ln.startswith("PROG "):
+                        try:
+                            i, n = ln.split()[1].split("/")
+                            st["pct"] = 36.0 + 40.0 * int(i) / max(1, int(n))
+                            st["stage"] = ln.split(" ", 2)[2].strip() if len(ln.split(" ", 2)) > 2 \
+                                else "method 3 · hearing every word"
+                        except Exception:                            # noqa: BLE001
+                            pass
+            except (ValueError, OSError):    # pipe closed under us: nothing more to read
+                pass
+        # STDOUT ON ITS OWN THREAD, NOT communicate(). communicate() reads
+        # stderr too, so it raced _err for the PROG lines and closed the pipe
+        # under it - "I/O operation on closed file" in server.out (2026-12-05).
+        so_buf: list = []
+
+        def _so():
+            try:
+                so_buf.append(p.stdout.read())
+            except (ValueError, OSError):
+                pass
         th = threading.Thread(target=_err, daemon=True)
         th.start()
+        tho = threading.Thread(target=_so, daemon=True)
+        tho.start()
         try:
-            so, _ = p.communicate(timeout=WORKER_TIMEOUT * 2)
+            p.wait(timeout=WORKER_TIMEOUT * 2)
         except subprocess.TimeoutExpired:
             p.kill()
             return {}
+        tho.join(10)
         th.join(5)
+        so = "".join(so_buf)
         try:
             res = json.loads((so or "").strip().splitlines()[-1])
         except Exception:                                        # noqa: BLE001

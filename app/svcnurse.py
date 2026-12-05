@@ -279,6 +279,18 @@ def install_spawn_priority() -> None:
                 SPAWN_IDLE["count"] += 1
         except Exception:                                # noqa: BLE001
             pass
+        # NO TEXT READER MAY DIE ON A BYTE (2026-12-05). text=True without
+        # errors= decodes with the locale's cp1252 and strict errors; one byte
+        # it has no character for (0x81, 0x9d - UTF-8 track titles from
+        # ffprobe) killed the reader thread and the caller got empty output.
+        # Hundreds of those tracebacks sat in server.out. The known callers now
+        # say encoding="utf-8"; this catches any caller that does not.
+        try:
+            if not a and (k.get("text") or k.get("universal_newlines") or k.get("encoding")) \
+                    and not k.get("errors"):
+                k["errors"] = "replace"
+        except Exception:                                # noqa: BLE001
+            pass
         orig(self, args, *a, **k)
 
     subprocess.Popen.__init__ = _init

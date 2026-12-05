@@ -608,7 +608,7 @@ def _minutes(path: str) -> float:
     from .jobs import _ffprobe_exe
     try:
         r = subprocess.run([_ffprobe_exe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                           capture_output=True, text=True, timeout=120, creationflags=0x08000000 if os.name == "nt" else 0)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=0x08000000 if os.name == "nt" else 0)
         return float((r.stdout or "0").strip() or 0) / 60.0
     except Exception:                                            # noqa: BLE001
         return 0.0

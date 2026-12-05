@@ -182,7 +182,7 @@ def _controllers() -> list:
 def _disks() -> list:
     """disk number -> storport port, port on the controller, model, parent."""
     r = subprocess.run(["wmic", "diskdrive", "get", "Index,SCSIPort,SCSIBus,Model,PNPDeviceID,Size", "/format:csv"],
-                       capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW, startupinfo=hidden_si())
+                       capture_output=True, text=True, errors="replace", timeout=30, creationflags=NO_WINDOW, startupinfo=hidden_si())
     rows = [ln.split(",") for ln in r.stdout.splitlines() if ln.strip()]
     if not rows:
         return []

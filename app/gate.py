@@ -836,6 +836,7 @@ def toggles() -> dict:
 LOW_TIERS = ("half", "two", "one")
 LOW_WORDS = {"half": "every lane at half its count", "two": "two jobs at a time",
              "one": "one job at a time"}
+NAMES_LOW = {"half": "half of every lane", "two": "two at a time", "one": "one at a time"}
 
 
 def low_tier() -> str:
@@ -3757,14 +3758,21 @@ def check_low() -> Reason:
             # "one job at a time" beside "nothing else is asking" explained
             # nothing (Erik, 2026-12-03).
             fz = autoprio.FREEZE
+            try:
+                from . import jobs as _jm
+                kinds = _jm.frozen_by_kind()
+            except Exception:                                    # noqa: BLE001
+                kinds = {"load": 0, "cap": 0}
             if fz.get("level"):
-                try:
-                    nfz = len(jobs_mod_frozen())
-                except Exception:                                # noqa: BLE001
-                    nfz = 0
+                nfz = kinds.get("load", 0)
                 lines.append(f"[[bad|**Paused {nfz} running job{'s' if nfz != 1 else ''} now**]] "
                              f"because {fz.get('why') or 'other programs need the machine'}"
                              f" - they run again 10 s after it calms (5 minutes at most)")
+            if kinds.get("cap"):
+                ncap = kinds["cap"]
+                lines.append(f"[[warn|**Paused {ncap} running job{'s' if ncap != 1 else ''} to match the cap**]]"
+                             f" - more were running than {NAMES_LOW.get(a.get('tier'), 'the tier')} allows;"
+                             " the newest wait and take over as the others finish (30 minutes at most)")
             if a.get("tier") and a.get("held_by"):
                 import time as _t
                 lines.append("[[warn|**Stepped down at "

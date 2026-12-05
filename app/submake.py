@@ -167,7 +167,7 @@ def english_audio(path: str) -> int | None:
     try:
         raw = subprocess.run([_ffprobe_exe(), "-v", "error", "-select_streams", "a",
                               "-show_entries", "stream=index:stream_tags=language,title",
-                              "-of", "json", path], capture_output=True, text=True, timeout=60,
+                              "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=NO_WINDOW).stdout
         streams = json.loads(raw or "{}").get("streams") or []
     except Exception:                                            # noqa: BLE001
@@ -291,7 +291,7 @@ def text_source(r: dict) -> dict | None:
         raw = subprocess.run([_ffprobe_exe(), "-v", "error", "-select_streams", "s",
                               "-show_entries", "stream=index,codec_name:stream_tags=language,title:"
                               "stream_disposition=forced", "-of", "json", r["path"]],
-                             capture_output=True, text=True, timeout=60,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=NO_WINDOW).stdout
         streams = json.loads(raw or "{}").get("streams") or []
     except Exception:                                            # noqa: BLE001
@@ -340,7 +340,7 @@ def signs_source(r: dict) -> dict | None:
         raw = subprocess.run([_ffprobe_exe(), "-v", "error", "-select_streams", "s",
                               "-show_entries", "stream=index,codec_name:stream_tags=language,title:"
                               "stream_disposition=forced", "-of", "json", r["path"]],
-                             capture_output=True, text=True, timeout=60,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=NO_WINDOW).stdout
         streams = json.loads(raw or "{}").get("streams") or []
     except Exception:                                            # noqa: BLE001

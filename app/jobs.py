@@ -1438,6 +1438,7 @@ class Worker:
             "paused_for_load": bool(getattr(self, "paused_for_load", False)
                                     or getattr(self, "paused_for_others", False)),
             "paused_for_others": bool(getattr(self, "paused_for_others", False)),
+            "paused_for_cap": _FROZEN_KIND.get(getattr(getattr(self, "job", None), "id", ""), "") == "cap",
             "pace_factor": float(getattr(self, "pace_factor", 0.0) or 0.0),
             "pace_why": getattr(self, "pace_why", "") or "",
             # Only ffmpeg's OWN estimate while ffmpeg is running; ours from
@@ -4370,10 +4371,21 @@ def _suspend_for_viewers() -> None:
 # priority, with the lane cut in force) until the episode ends.
 _FROZEN: dict[str, tuple[float, list]] = {}   # job id -> (since, pids frozen)
 _FROZEN_CAPPED: set[str] = set()
+# CAP FREEZE (Erik, 2026-12-05: "when auto mode steps down and workers are over
+# the cap it pauses enough to match the cap"). A step-down used to stop only
+# NEW jobs, so a drop to "two at a time" with five running stayed at five until
+# three finished. Now the newest running jobs over the cap are frozen as well;
+# frozen jobs keep their slot, so nothing new starts in their place, and as an
+# active job ends the newest frozen one is thawed to fill it. A cap freeze may
+# last CAP_FREEZE_MAX_S (the tier can hold for many minutes), the load freeze
+# above keeps its 5 minutes.
+CAP_FREEZE_MAX_S = 1800.0
+_FROZEN_KIND: dict[str, str] = {}             # job id -> "load" | "cap"
 
 
 def _thaw(jid: str, now: float, capped: bool, live: dict) -> None:
     since, pids = _FROZEN.pop(jid, (now, []))
+    kind = _FROZEN_KIND.pop(jid, "load")
     for pid in pids:
         try:
             psutil.Process(pid).resume()
@@ -4384,8 +4396,62 @@ def _thaw(jid: str, now: float, capped: bool, live: dict) -> None:
         w.paused_for_others = False
         joblog.log(f"resumed after {now - since:.0f}s - "
                    + ("held the longest it may; it runs on at idle priority while auto "
-                      "priority keeps new jobs back" if capped else "other programs have calmed down"),
+                      "priority keeps new jobs back" if capped else
+                      "auto priority has room for it again" if kind == "cap" else
+                      "other programs have calmed down"),
                    "info", jid)
+
+
+def _cap_targets(live: dict) -> tuple[list, str]:
+    """([job ids], why): the running jobs over auto priority's present cap,
+    newest first, that should be frozen so the running count matches it.
+    Only while auto priority is on and has stepped down. Viewer-paused jobs
+    are not running and are left out; frozen ones still count, so the same
+    jobs stay picked from tick to tick."""
+    try:
+        from . import autoprio
+        if not autoprio.STATE.get("on"):
+            return [], ""
+        tier = gate.low_tier()
+        if not tier:
+            return [], ""
+        lim = gate.low_limit()
+        name = autoprio.NAMES.get(tier, tier)
+        words = gate.LOW_WORDS.get(tier, "")
+        cause = autoprio.STATE.get("held_by") or ""
+    except Exception:                                    # noqa: BLE001
+        return [], ""
+    rows = [w for j, w in live.items() if j not in _SUSPENDED]
+    rows.sort(key=lambda w: float(getattr(w, "started_at", 0) or 0), reverse=True)
+
+    def pick(group: list, keep: int) -> list:
+        out, excess = [], len(group) - max(0, keep)
+        for w in group:
+            if excess <= 0:
+                break
+            j = w.job.id
+            if j in _FROZEN_CAPPED:
+                continue                                 # served its time; counts, cannot be picked
+            if getattr(w, "proc", None) is None and j not in _FROZEN:
+                continue                                 # work inside nuarr itself: nothing to freeze
+            out.append(j)
+            excess -= 1
+        return out
+    if lim:
+        got = pick(rows, lim)
+    else:                                                # 'half': each lane at half its count
+        by: dict = {}
+        for w in rows:
+            by.setdefault(getattr(w, "pool", "") or "encode", []).append(w)
+        got = []
+        for pool, group in by.items():
+            try:
+                got += pick(group, _capacity_now(pool))
+            except Exception:                            # noqa: BLE001
+                pass
+    why = (f"auto priority stepped down to {name} ({words})"
+           + (f" because {cause}" if cause else ""))
+    return got, why
 
 
 def _freeze_for_others() -> None:
@@ -4402,21 +4468,28 @@ def _freeze_for_others() -> None:
         jid = getattr(getattr(w, "job", None), "id", "") or ""
         if jid:
             live[jid] = w
-    if not lvl:
-        _FROZEN_CAPPED.clear()
     cand = [w for j, w in live.items()
             if getattr(w, "proc", None) is not None or j in _FROZEN]
     cand.sort(key=lambda w: float(getattr(w, "started_at", 0) or 0), reverse=True)
     n = len(cand) if lvl >= 2 else ((len(cand) + 1) // 2 if lvl == 1 else 0)
-    want = {w.job.id for w in cand[:n]}
+    # job id -> (kind, why): the load freeze first, then the cap freeze
+    want = {w.job.id: ("load", why) for w in cand[:n]}
+    cap_ids, cap_why = _cap_targets(live)
+    for j in cap_ids:
+        want.setdefault(j, ("cap", cap_why))
+    if not lvl and not cap_ids:
+        _FROZEN_CAPPED.clear()
     for jid in list(_FROZEN):
-        capped = now - _FROZEN[jid][0] > cap
+        if jid in want:
+            _FROZEN_KIND[jid] = want[jid][0]             # load -> cap when the load calms but the tier holds
+        limit = CAP_FREEZE_MAX_S if _FROZEN_KIND.get(jid) == "cap" else cap
+        capped = now - _FROZEN[jid][0] > limit
         if jid in want and not capped:
             continue
         if capped:
             _FROZEN_CAPPED.add(jid)
         _thaw(jid, now, capped, live)
-    for jid in want:
+    for jid, (kind, jwhy) in want.items():
         if jid in _FROZEN or jid in _FROZEN_CAPPED:
             continue
         w = live[jid]
@@ -4435,8 +4508,9 @@ def _freeze_for_others() -> None:
                 pass
         if pids:
             _FROZEN[jid] = (now, pids)
+            _FROZEN_KIND[jid] = kind
             w.paused_for_others = True
-            joblog.log(f"paused - {why}", "info", jid)
+            joblog.log(f"paused - {jwhy}", "info", jid)
     _FROZEN_CAPPED.intersection_update(live)
 
 
@@ -4456,6 +4530,14 @@ _atexit.register(_thaw_all)
 
 def frozen_jobs() -> dict:
     return {j: v[0] for j, v in _FROZEN.items()}
+
+
+def frozen_by_kind() -> dict:
+    """{"load": n, "cap": n} - how many jobs each freeze holds now."""
+    out = {"load": 0, "cap": 0}
+    for j in _FROZEN:
+        out[_FROZEN_KIND.get(j, "load")] = out.get(_FROZEN_KIND.get(j, "load"), 0) + 1
+    return out
 
 
 def _buffer_hold_read() -> tuple[bool, str]:
@@ -8811,6 +8893,7 @@ def _io_by_disk(workers: list["Worker"]) -> list[dict]:
             "paused_for_load": bool(getattr(w, "paused_for_load", False)
                                     or getattr(w, "paused_for_others", False)),
             "paused_for_others": bool(getattr(w, "paused_for_others", False)),
+            "paused_for_cap": _FROZEN_KIND.get(getattr(getattr(w, "job", None), "id", ""), "") == "cap",
             "pace_factor": float(getattr(w, "pace_factor", 0.0) or 0.0),
             "pace_why": getattr(w, "pace_why", "") or "",
             "dest_disk": w.dest_disk, "stage_device": w.stage_device,

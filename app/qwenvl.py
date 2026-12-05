@@ -150,7 +150,7 @@ class Helper:
             if not loaded:
                 import subprocess
                 out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
-                                      "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                      "--format=csv,noheader,nounits"], capture_output=True, text=True, errors="replace",
                                      timeout=10, creationflags=0x08000000).stdout.split(",")
                 free = (float(out[1]) - float(out[0])) / 1024
                 ok = free >= LOAD_GB

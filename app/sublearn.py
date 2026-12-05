@@ -472,7 +472,7 @@ def _current(row) -> tuple:
     try:
         st = json.loads(subprocess.run([fp, "-v", "error", "-select_streams", "s", "-show_entries",
                                         "stream=index:stream_tags=title", "-of", "json", path],
-                                       capture_output=True, text=True, timeout=60,
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout)["streams"]
     except Exception:                                            # noqa: BLE001
         return None, "unreadable"

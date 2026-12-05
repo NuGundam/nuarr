@@ -33,7 +33,10 @@ HOW IT MOVES - quick to give way, slow to take back, like the disk yield:
            stayed under 80 % of the mark that holds the current tier - so a
            load sitting right on a mark does not flap the queue
 
-It only ever narrows what STARTS. A running job is never stopped by a tier.
+A tier narrows what STARTS, and since 2026-12-05 it also freezes the newest
+running jobs over its cap until the count matches (jobs._cap_targets; a job is
+held at most 30 minutes). Frozen jobs keep their slot and take over, oldest
+first, as the active ones finish.
 
 NOT SEEN: load inside the Hyper-V machines (the host's counters do not carry
 it), and video memory per process (the driver does not report it here).
@@ -187,8 +190,15 @@ def who(cause: str) -> str:
         if cause == "graphics card":
             return ", ".join(f"{_short(k)} {v:.0f} %" for k, v in _WHO["gpu"])
         if cause == "memory":
-            return ", ".join(f"{_short(k)} {v / 1024:.1f} GB"
-                             for k, v in (system.EXT_CPU.get("top_ram") or []))
+            # Hyper-V machines count too: their memory is in no process
+            # (system.vm_memory), and they are usually the biggest holders.
+            rows = [(_short(k), v) for k, v in (system.EXT_CPU.get("top_ram") or [])]
+            try:
+                rows += [(f"VM {k}", v) for k, v in system.vm_memory()]
+            except Exception:                                    # noqa: BLE001
+                pass
+            return ", ".join(f"{k} {v / 1024:.1f} GB"
+                             for k, v in sorted(rows, key=lambda kv: -kv[1])[:3])
     except Exception:                                            # noqa: BLE001
         pass
     return ""

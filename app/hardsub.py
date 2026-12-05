@@ -533,7 +533,7 @@ def _pix(path: str) -> tuple:
     try:
         r = subprocess.run([_ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries",
                             "stream=pix_fmt,height", "-of", "default=nw=1", path],
-                           capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW, startupinfo=hidden_si())
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=NO_WINDOW, startupinfo=hidden_si())
         # key=value lines: ffprobe prints them in ITS order, not the asked one
         kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
         return kv.get("pix_fmt", "").strip(), int(kv.get("height") or 0)

@@ -50,7 +50,7 @@ def vram() -> tuple[float, float] | None:
         return _CACHE["v"]
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
-                              "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, errors="replace",
                              timeout=10, creationflags=0x08000000).stdout.strip().splitlines()[0]
         used, total = (float(x) / 1024 for x in out.split(","))
         _CACHE.update(at=time.time(), v=(used, total))
