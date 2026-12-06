@@ -18958,9 +18958,22 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
        column.
        The one exception is Manual pause, which is not policy but a stop
        switch, so a working copy of it stays here - see #gateQuick. -->
-  <!-- THE JOB GATE MOVED DOWN (Erik, 2026-12-06): it now sits between Queue
-       and Processing System, merged with the auto priority grid - see
-       #gatePanel there. -->
+  <!-- ONE PANEL FOR EVERYTHING THAT LIMITS THE QUEUE (Erik, 2026-12-06).
+       Top to bottom: the open/holding banner with the quiet checks as chips
+       (#gate), the auto priority notes and grid (#apxNotes, #autoBody - only
+       while the Auto tier is on), the checks that have something to say as
+       full rows (#gateRows), and who is watching (#plexCards). -->
+  <div class="one top">
+  <div class="panel" id="gatePanel">
+    <h2>Job gate<span class="live"><span class="dot"></span>live</span>
+      <span id="gateQuick" class="gquick"></span></h2>
+    <div id="gate"><div class="dim" style="padding:14px">checking…</div></div>
+    <div id="apxNotes"></div>
+    <div id="autoBody" style="display:none"></div>
+    <div id="gateRows"></div>
+    <div id="plexCards" style="display:none"></div>
+  </div>
+  </div>
   <!-- Skeletons live in the INITIAL markup, not injected by JS: they are
        what the page shows before any script has run, which is exactly the
        window they exist to cover. Each loader's first paint replaces them. -->
@@ -19202,20 +19215,6 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
   <!-- AUTO PRIORITY (Erik, 2026-12-05): every mode with its conditions, met
        or not. Its own full-width panel between what waits and what runs;
        shown only while the Auto tier is on. Filled by paintApx(). -->
-  <!-- ONE PANEL FOR EVERYTHING THAT LIMITS THE QUEUE (Erik, 2026-12-06).
-       Top to bottom: the open/holding banner with the quiet checks as chips
-       (#gate), the auto priority notes and grid (#apxNotes, #autoBody - only
-       while the Auto tier is on), the checks that have something to say as
-       full rows (#gateRows), and who is watching (#plexCards). -->
-  <div class="panel" id="gatePanel">
-    <h2>Job gate<span class="live"><span class="dot"></span>live</span>
-      <span id="gateQuick" class="gquick"></span></h2>
-    <div id="gate"><div class="dim" style="padding:14px">checking…</div></div>
-    <div id="apxNotes"></div>
-    <div id="autoBody" style="display:none"></div>
-    <div id="gateRows"></div>
-    <div id="plexCards" style="display:none"></div>
-  </div>
   <div class="panel" id="transcoding">
     <h2>Processing System<span class="live"><span class="dot"></span>live</span>
         <span class="live"><button onclick="cancelAll()"
