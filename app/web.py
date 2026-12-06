@@ -17573,31 +17573,30 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
    met or not. One persistent node moved back into the row after each repaint,
    so the bars and the highlight glide instead of jumping. Not gated on
    prefers-reduced-motion: this server always reports it. */
-.apx{margin-top:8px;padding:10px 14px;border:1px solid rgba(255,255,255,.07);border-radius:8px;
-  background:rgba(255,255,255,.02);max-width:1040px;font-size:11.5px;color:var(--dim)}
-.apx-g{display:grid;grid-template-columns:210px repeat(3,minmax(0,1fr));column-gap:16px;align-items:center}
-.apx-cap{font-size:10.5px;line-height:1.45}
+.apx{padding:14px 18px 12px;font-size:13px;color:var(--dim)}
+.apx-g{display:grid;grid-template-columns:minmax(230px,18%) repeat(3,minmax(0,1fr));column-gap:36px;align-items:center}
+.apx-cap{font-size:12px;line-height:1.5}
 .apx-n{color:var(--fg);font-weight:600;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
 .apx-v{transition:color .4s}
 .apx-h[data-l=ok] .apx-v{color:var(--ok)}.apx-h[data-l=warn] .apx-v{color:var(--warn)}
 .apx-h[data-l=bad] .apx-v{color:var(--bad)}.apx-h[data-l=off] .apx-v{color:var(--dim);font-weight:400;white-space:nowrap}
-.apx-m{position:relative;height:6px;border-radius:3px;background:rgba(255,255,255,.08);margin-top:5px;overflow:hidden}
-.apx-f{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:3px;background:var(--ok);overflow:hidden;
+.apx-m{position:relative;height:9px;border-radius:5px;background:rgba(255,255,255,.08);margin-top:5px;overflow:hidden}
+.apx-f{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:5px;background:var(--ok);overflow:hidden;
   transition:width .9s cubic-bezier(.2,.8,.2,1),background-color .4s}
 .apx-h[data-l=warn] .apx-f{background:var(--warn)}.apx-h[data-l=bad] .apx-f{background:var(--bad)}
-.apx-f::after{content:'';position:absolute;top:0;bottom:0;left:0;width:60px;
+.apx-f::after{content:'';position:absolute;top:0;bottom:0;left:0;width:90px;
   background:linear-gradient(90deg,transparent,rgba(255,255,255,.55),transparent);
-  transform:translateX(-60px);animation:apxsheen 2.8s ease-in-out infinite}
-@keyframes apxsheen{60%,100%{transform:translateX(420px)}}
+  transform:translateX(-90px);animation:apxsheen 3.2s ease-in-out infinite}
+@keyframes apxsheen{60%,100%{transform:translateX(900px)}}
 .apx-m s{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:rgba(255,255,255,.3);
   text-decoration:none;transition:background-color .3s}
 .apx-m s.on{background:#fff}
-.apx-tk{position:relative;height:13px;font-size:9.5px}
-.apx-tk span{position:absolute;top:1px;transform:translateX(-50%);transition:color .3s}
+.apx-tk{position:relative;height:17px;font-size:11px}
+.apx-tk span{position:absolute;top:2px;transform:translateX(-50%);transition:color .3s}
 .apx-tk span.on{color:var(--fg)}
-.apx-rows{position:relative;margin-top:6px}
-.apx-row{position:relative;height:28px;border-top:1px solid rgba(255,255,255,.05)}
-.apx-cur{position:absolute;left:-8px;right:-8px;top:0;height:28px;border-radius:6px;
+.apx-rows{position:relative;margin-top:8px}
+.apx-row{position:relative;height:36px;border-top:1px solid rgba(255,255,255,.05)}
+.apx-cur{position:absolute;left:-10px;right:-10px;top:0;height:36px;border-radius:7px;
   background:rgba(63,185,80,.11);box-shadow:inset 3px 0 0 var(--ok);
   transition:transform .6s cubic-bezier(.2,.8,.2,1),background-color .4s,box-shadow .4s;
   animation:apxbreathe 2.6s ease-in-out infinite}
@@ -17605,18 +17604,18 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .apx-cur[data-t=one]{background:rgba(248,81,73,.13);box-shadow:inset 3px 0 0 var(--bad)}
 @keyframes apxbreathe{50%{opacity:.5}}
 .apx-mode{white-space:nowrap;overflow:hidden}
-.apx-mode b{color:var(--dim);font-weight:600;transition:color .4s}
+.apx-mode b{color:var(--dim);font-weight:600;font-size:14px;transition:color .4s}
 .apx-row.cur .apx-mode b,.apx-row.ask .apx-mode b{color:var(--fg)}
-.apx-mode span{margin-left:6px;font-size:10.5px}
-.apx-mode em{font-style:normal;margin-left:7px;font-size:9.5px;padding:1px 7px;border-radius:8px;
+.apx-mode span{margin-left:8px;font-size:12px}
+.apx-mode em{font-style:normal;margin-left:9px;font-size:11px;padding:1px 8px;border-radius:9px;
   border:1px solid currentColor;color:var(--ok)}
 .apx-mode em:empty{display:none}
 .apx-row.ask .apx-mode em{color:var(--warn);animation:apxbreathe 1.1s ease-in-out infinite}
-.apx-c{display:flex;gap:6px;align-items:baseline;white-space:nowrap;overflow:hidden;transform-origin:left center;
+.apx-c{display:flex;gap:8px;align-items:baseline;white-space:nowrap;overflow:hidden;transform-origin:left center;
   transition:opacity .4s}
-.apx-c i{font-style:normal;width:12px;text-align:center;font-weight:700}
+.apx-c i{font-style:normal;width:15px;text-align:center;font-weight:700}
 .apx-ct{font-weight:600;transition:color .4s}
-.apx-cd{font-size:10.5px}
+.apx-cd{font-size:12px}
 .apx-c[data-s=no]{opacity:.62}.apx-c[data-s=off]{opacity:.4}
 .apx-c[data-s=ok] i,.apx-c[data-s=ok] .apx-ct{color:var(--ok)}
 .apx-c[data-s=warn] i,.apx-c[data-s=warn] .apx-ct{color:var(--warn)}
@@ -17624,13 +17623,13 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .apx-c.pop{animation:apxpop .8s ease-out}
 @keyframes apxpop{0%{transform:scale(1);filter:brightness(1)}25%{transform:scale(1.14);filter:brightness(1.8)}
   100%{transform:scale(1);filter:brightness(1)}}
-.apx-foot{margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.07);line-height:1.6}
+.apx-foot{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.07);line-height:1.6}
 .apx-step{display:flex;gap:12px;align-items:center}
 .apx-st b,.apx-fz b{color:var(--fg);font-weight:600}
-.apx-bar{flex:0 0 170px;height:5px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
+.apx-bar{flex:0 0 280px;height:7px;border-radius:4px;background:rgba(255,255,255,.08);overflow:hidden}
 .apx-bar i{display:block;height:100%;width:0;background:var(--ok);transition:width 1s linear}
 .apx-bar.warn i{background:var(--warn)}.apx-bar.hide{visibility:hidden}
-.apx-chip{display:inline-block;margin-left:8px;padding:0 8px;border-radius:9px;border:1px solid rgba(255,255,255,.12);
+.apx-chip{display:inline-block;margin-left:10px;padding:0 10px;border-radius:10px;border:1px solid rgba(255,255,255,.12);
   transition:color .3s,border-color .3s}
 .apx-chip.on{color:var(--bad);border-color:var(--bad);font-weight:600;animation:apxbreathe 1.1s ease-in-out infinite}
 .gscope{margin-left:8px;font-size:10px;text-transform:uppercase;
@@ -19202,6 +19201,14 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
       <div id="tcSubBody" class="scrollbox nohz" style="height:340px"></div>
     </div>
     <div id="queueList" class="qbox"></div>
+  </div>
+  <!-- AUTO PRIORITY (Erik, 2026-12-05): every mode with its conditions, met
+       or not. Its own full-width panel between what waits and what runs;
+       shown only while the Auto tier is on. Filled by paintApx(). -->
+  <div class="panel" id="autoPanel" style="display:none">
+    <h2>Auto priority<span class="live"><span class="dot"></span>live</span>
+        <span id="apxHead" class="live"></span></h2>
+    <div id="autoBody"></div>
   </div>
   <div class="panel" id="transcoding">
     <h2>Processing System<span class="live"><span class="dot"></span>live</span>
@@ -31758,10 +31765,7 @@ async function loadGate(){
         ? `<span class="gscope">${esc(r.scope)}</span>` : '';
       // The Low Priority row on auto: the live figures go to the animated
       // panel (paintApx) in place of their one-line summary.
-      const apx = r.name==='low priority' && (g.low_auto||{}).on;
-      const extra = (r.extra||[]).filter(x=>!(apx && x.indexOf('**Outside nuarr right now:**')===0))
-        .map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('')
-        + (apx?'<div class="apxslot"></div>':'');
+      const extra = (r.extra||[]).map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('');
       return `<tr class="${r.blocked?'grow-hold':''}">
       <td class="gname"><span class="pill ${cls}" title="${esc(tip)}"
         ><span class="gdot"></span>${esc(r.label||r.name)}</span></td>
@@ -31820,8 +31824,11 @@ function apxPos(v,m){
   return 100;
 }
 function paintApx(A){
-  const slot=document.querySelector('#gate .apxslot');
-  if(!slot || !A || !A.on) return;
+  const slot=document.getElementById('autoBody'), pan=document.getElementById('autoPanel');
+  if(!slot || !pan) return;
+  const show=!!(A && A.on);
+  if(pan.style.display!==(show?'':'none')) pan.style.display=show?'':'none';
+  if(!show) return;
   if(!_apxEl) _apxEl=apxBuild();
   const moved=_apxEl.parentNode!==slot;
   if(moved) slot.appendChild(_apxEl);
@@ -31896,7 +31903,9 @@ function apxDraw(){
     });
   });
   const hl=el.querySelector('.apx-cur');
-  hl.dataset.t=T; hl.style.transform='translateY('+(Math.max(0,ti)*28)+'px)';
+  hl.dataset.t=T; hl.style.transform='translateY('+(Math.max(0,ti)*36)+'px)';
+  const hd=document.getElementById('apxHead');
+  if(hd) html(hd, '<span class="gx-'+(T?(T==='one'?'bad':'warn'):'ok')+'">'+APX_N[T]+' - '+APX_W[T]+'</span>');
   // what happens next, with its clock
   const fmt=x=>x>=60 ? Math.floor(x/60)+' min '+String(Math.floor(x%60)).padStart(2,'0')+' s' : Math.ceil(x)+' s';
   const bar=el.querySelector('.apx-bar'); let msg, frac=null, warn=false;
