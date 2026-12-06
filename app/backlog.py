@@ -19,6 +19,8 @@ from .db import cursor
 TTL_S = 60.0
 _CACHE: dict = {"at": 0.0, "rows": [], "secs": 0.0}
 _LOCK = threading.Lock()
+DUB_TTL_S = 900.0
+_DUB: dict = {"at": 0.0, "n": None}
 
 
 def _jobs() -> dict:
@@ -78,7 +80,40 @@ def _gather() -> list[dict]:
         return qwenjudge.waiting()
     add("qwen", "Qwen judge", _qj, "pictures", "/settings#qwen")
 
-    add("submake", "Subtitle maker queue", lambda: jobs.get("submake", 0))
+    # THE WHOLE LIBRARY, NOT THE QUEUE (Erik, 2026-12-06: "overall, which I
+    # would prefer"). The maker's queue is topped up six at a time, so the
+    # queue count said 16 while 1,835 files still wanted English subtitles
+    # made and ~13,400 wanted a dub track. Same selection the two library
+    # switches feed from (subneed.make_missing / dub_count), counted whole.
+    qn = jobs.get("submake", 0)
+
+    def _sm():
+        from . import subneed, submake
+        libs = subneed.makers()
+        if not libs:
+            return 0
+        qs = ",".join("?" * len(libs))
+        with cursor() as cur:
+            ids = [int(r["file_id"]) for r in cur.execute(
+                "SELECT n.file_id FROM sub_need n JOIN files f ON f.id=n.file_id "
+                f" WHERE n.library IN ({qs}) AND n.lang='eng' AND n.state IN (?, ?) "
+                "   AND f.state NOT IN ('deleted','duplicate')",
+                (*libs, subneed.MISSING, subneed.WANT))]
+        g = submake.gate_many(ids)
+        return sum(1 for v in g.values() if v in ("none", "pending"))
+    add("submake", "Subtitle maker (missing English)", _sm,
+        f"files · {qn} in its queue" if qn else "files", "/settings#subai")
+
+    def _dub():
+        # 10 s of probe reading - kept 15 minutes, apart from the minute cache
+        now = time.time()
+        if now - _DUB["at"] > DUB_TTL_S:
+            from . import subneed
+            if not subneed.dubbers():
+                return 0
+            _DUB.update(n=sum(subneed.dub_count().values()), at=now)
+        return _DUB["n"]
+    add("dub", "Subtitle maker (dub / CC)", _dub, goto="/settings#subai")
 
     def _st():
         from . import subtiming
