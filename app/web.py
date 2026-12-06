@@ -17569,6 +17569,12 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .gx{font-size:11.5px;color:var(--dim);margin-top:3px;line-height:1.5}
 .gxk{color:var(--fg);font-weight:600}
 .gx-ok{color:var(--ok);font-weight:600}.gx-warn{color:var(--warn);font-weight:600}.gx-bad{color:var(--bad);font-weight:600}
+.gchips{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:9px 14px;border-bottom:1px solid var(--line)}
+.gchl{font-size:11.5px;color:var(--dim);margin-right:4px}
+.gchip{font-size:11.5px;padding:2px 10px;cursor:default}
+.gchip i{font-style:normal;margin-left:7px;opacity:.7}
+#apxNotes{padding:8px 18px 0}#apxNotes:empty{display:none}
+#autoBody{border-bottom:1px solid var(--line)}
 /* AUTO PRIORITY PANEL (Erik, 2026-12-05): every mode with its three conditions,
    met or not. One persistent node moved back into the row after each repaint,
    so the bars and the highlight glide instead of jumping. Not gated on
@@ -18952,18 +18958,9 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
        column.
        The one exception is Manual pause, which is not policy but a stop
        switch, so a working copy of it stays here - see #gateQuick. -->
-  <div class="one top">
-    <div class="panel" id="gatePanel">
-      <h2>Job gate<span class="live"><span class="dot"></span>live</span>
-        <span id="gateQuick" class="gquick"></span></h2>
-      <div id="gate"><div class="dim" style="padding:14px">checking…</div></div>
-      <!-- Who is watching, with artwork. Under the gate rows rather than
-           inside the Plex row: it is evidence for that row, and squeezing
-           poster art into a status line would make the status harder to read
-           rather than easier. -->
-      <div id="plexCards" style="display:none"></div>
-    </div>
-  </div>
+  <!-- THE JOB GATE MOVED DOWN (Erik, 2026-12-06): it now sits between Queue
+       and Processing System, merged with the auto priority grid - see
+       #gatePanel there. -->
   <!-- Skeletons live in the INITIAL markup, not injected by JS: they are
        what the page shows before any script has run, which is exactly the
        window they exist to cover. Each loader's first paint replaces them. -->
@@ -19205,10 +19202,19 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
   <!-- AUTO PRIORITY (Erik, 2026-12-05): every mode with its conditions, met
        or not. Its own full-width panel between what waits and what runs;
        shown only while the Auto tier is on. Filled by paintApx(). -->
-  <div class="panel" id="autoPanel" style="display:none">
-    <h2>Auto priority<span class="live"><span class="dot"></span>live</span>
-        <span id="apxHead" class="live"></span></h2>
-    <div id="autoBody"></div>
+  <!-- ONE PANEL FOR EVERYTHING THAT LIMITS THE QUEUE (Erik, 2026-12-06).
+       Top to bottom: the open/holding banner with the quiet checks as chips
+       (#gate), the auto priority notes and grid (#apxNotes, #autoBody - only
+       while the Auto tier is on), the checks that have something to say as
+       full rows (#gateRows), and who is watching (#plexCards). -->
+  <div class="panel" id="gatePanel">
+    <h2>Job gate<span class="live"><span class="dot"></span>live</span>
+      <span id="gateQuick" class="gquick"></span></h2>
+    <div id="gate"><div class="dim" style="padding:14px">checking…</div></div>
+    <div id="apxNotes"></div>
+    <div id="autoBody" style="display:none"></div>
+    <div id="gateRows"></div>
+    <div id="plexCards" style="display:none"></div>
   </div>
   <div class="panel" id="transcoding">
     <h2>Processing System<span class="live"><span class="dot"></span>live</span>
@@ -31749,7 +31755,25 @@ async function loadGate(){
       + clears.map(r=>`<div class="gclear"><span class="gck">Clears</span>`
           + `${esc(r.clears)}</div>`).join('');
 
-  const rows=g.reasons.map(r=>{
+  // QUIET CHECKS ARE CHIPS, not rows: nine lines of "nothing to report" were
+  // most of this panel. A check gets its full row only while it is live,
+  // holding or broken; its sentence stays in the chip's tooltip. The Low
+  // Priority row on auto is neither - the grid below is that row.
+  const lowAuto=!!(g.low_auto||{}).on;
+  const isLow=r=>lowAuto && r.name==='low priority';
+  const loud=r=>!!(r.error||r.blocked||r.active);
+  const plain=s=>String(s||'').split('**').join('').split('[[ok|').join('').split('[[warn|').join('')
+    .split('[[bad|').join('').split(']]').join('');
+  const quiet=g.reasons.filter(r=>!loud(r) && !isLow(r));
+  const chips=quiet.length ? `<div class="gchips"><span class="gchl">${quiet.length} quiet</span>`
+    + quiet.map(r=>{ const d=plain(r.detail);
+        return `<span class="pill g-idle gchip" title="${esc([d].concat((r.extra||[]).map(plain)).join(' - '))}"
+          ><span class="gdot"></span>${esc(r.label||r.name)}${d && d.length<=26?`<i>${esc(d)}</i>`:''}</span>`; }).join('')
+    + `</div>` : '';
+  const low=g.reasons.find(isLow);
+  const notes=low ? (low.extra||[]).filter(x=>x.indexOf('**Outside nuarr right now:**')!==0)
+    .map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('') : '';
+  const rows=g.reasons.filter(r=>loud(r) && !isLow(r)).map(r=>{
       // Three states, not two. "not blocking" was covering both "live and
       // busy" and "nothing here", which are the two most different things on
       // this panel.
@@ -31777,8 +31801,9 @@ async function loadGate(){
         ${extra}</td>
     </tr>`;}).join('');
   setHTML(document.getElementById('gate'),
-     `<div class="gbanner ${g.open?'open':'hold'}">${hdr}</div>
-      <table class="gtab">${rows}</table>`);
+     `<div class="gbanner ${g.open?'open':'hold'}">${hdr}</div>${chips}`);
+  setHTML(document.getElementById('apxNotes'), notes);
+  setHTML(document.getElementById('gateRows'), rows?`<table class="gtab">${rows}</table>`:'');
   paintGateCfg(g.toggles||{});
   _lowTier = g.low_tier||'';
   _lowAuto = g.low_auto||null;
@@ -31824,8 +31849,8 @@ function apxPos(v,m){
   return 100;
 }
 function paintApx(A){
-  const slot=document.getElementById('autoBody'), pan=document.getElementById('autoPanel');
-  if(!slot || !pan) return;
+  const slot=document.getElementById('autoBody'), pan=slot;
+  if(!slot) return;
   const show=!!(A && A.on);
   if(pan.style.display!==(show?'':'none')) pan.style.display=show?'':'none';
   if(!show) return;
