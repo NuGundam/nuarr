@@ -63,7 +63,7 @@ _SKIP_GPU = ("ollama", "llama-server")
 STATE: dict = {"on": False, "tier": "", "want": "", "why": "", "cause": "",
                "cpu": 0.0, "gpu": 0.0, "ram_free": 100.0, "gpu_seen": True,
                "tighten_since": 0.0, "relax_since": 0.0, "relax_in": 0, "at": 0.0,
-               "changed_at": 0.0,
+               "changed_at": 0.0, "calm": False,
                # who is behind the figure now, and who the last step-down was for
                "who": "", "held_by": "", "held_at": 0.0}
 _WHO: dict = {"gpu": []}
@@ -227,6 +227,7 @@ def step(m: dict, now: float | None = None) -> str | None:
     STATE.update(want=want, cause=cause, why=why, at=now, who=who(cause) if cause else "", **m)
     ci, wi = ORDER.index(cur), ORDER.index(want)
     if wi > ci:                                   # asked to give way
+        STATE["calm"] = False
         STATE["relax_since"] = 0.0
         STATE["relax_in"] = 0
         if not STATE["tighten_since"]:
@@ -239,11 +240,13 @@ def step(m: dict, now: float | None = None) -> str | None:
         return None
     STATE["tighten_since"] = 0.0
     if ci == 0:
+        STATE["calm"] = False
         STATE["relax_since"] = 0.0
         STATE["relax_in"] = 0
         return None
     # may it take a tier back? only with every input clear of the current mark
     calm = ORDER.index(tier_for(m, RELAX_BAND)[0]) < ci
+    STATE["calm"] = calm
     if not calm:
         STATE["relax_since"] = 0.0
         STATE["relax_in"] = int(RELAX_S)
@@ -306,11 +309,28 @@ def freeze_tick(now: float | None = None) -> None:
                       why=FREEZE["why"] if new else "")
 
 
+def _instant() -> dict:
+    """The figures as they are this second - what the real-time freeze reads."""
+    try:
+        from . import system
+        now = time.time()
+        ext = system.EXT_CPU
+        return {"cpu": round(float(ext.get("pct") or 0.0)
+                             if now - float(ext.get("at") or 0) < 15 else 0.0, 1),
+                "box": round(float((system._LATEST or {}).get("cpu_pct") or 0.0), 1),
+                "gpu": round(float(_GPU_RING[-1][1]) if _GPU_RING else 0.0, 1)}
+    except Exception:                                            # noqa: BLE001
+        return {"cpu": 0.0, "box": 0.0, "gpu": 0.0}
+
+
 def status() -> dict:
+    ts = float(STATE.get("tighten_since") or 0.0)
     return {k: STATE[k] for k in ("on", "tier", "want", "why", "cause", "cpu", "gpu",
                                   "ram_free", "gpu_seen", "relax_in", "at",
-                                  "who", "held_by", "held_at")} | {
+                                  "who", "held_by", "held_at", "calm")} | {
         "marks": MARKS, "relax_s": RELAX_S, "tighten_s": TIGHTEN_S,
+        "relax_band": RELAX_BAND, "now": _instant(),
+        "tighten_in": max(0, int(TIGHTEN_S - (time.time() - ts))) if ts else None,
         "freeze": dict(FREEZE), "freeze_cap_s": FREEZE_CAP_S}
 
 

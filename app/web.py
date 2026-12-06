@@ -17569,6 +17569,70 @@ tr.actsub.genhead .wrap>div.ell{white-space:nowrap;overflow:hidden;
 .gx{font-size:11.5px;color:var(--dim);margin-top:3px;line-height:1.5}
 .gxk{color:var(--fg);font-weight:600}
 .gx-ok{color:var(--ok);font-weight:600}.gx-warn{color:var(--warn);font-weight:600}.gx-bad{color:var(--bad);font-weight:600}
+/* AUTO PRIORITY PANEL (Erik, 2026-12-05): every mode with its three conditions,
+   met or not. One persistent node moved back into the row after each repaint,
+   so the bars and the highlight glide instead of jumping. Not gated on
+   prefers-reduced-motion: this server always reports it. */
+.apx{margin-top:8px;padding:10px 14px;border:1px solid rgba(255,255,255,.07);border-radius:8px;
+  background:rgba(255,255,255,.02);max-width:1040px;font-size:11.5px;color:var(--dim)}
+.apx-g{display:grid;grid-template-columns:210px repeat(3,minmax(0,1fr));column-gap:16px;align-items:center}
+.apx-cap{font-size:10.5px;line-height:1.45}
+.apx-n{color:var(--fg);font-weight:600;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
+.apx-v{transition:color .4s}
+.apx-h[data-l=ok] .apx-v{color:var(--ok)}.apx-h[data-l=warn] .apx-v{color:var(--warn)}
+.apx-h[data-l=bad] .apx-v{color:var(--bad)}.apx-h[data-l=off] .apx-v{color:var(--dim);font-weight:400;white-space:nowrap}
+.apx-m{position:relative;height:6px;border-radius:3px;background:rgba(255,255,255,.08);margin-top:5px;overflow:hidden}
+.apx-f{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:3px;background:var(--ok);overflow:hidden;
+  transition:width .9s cubic-bezier(.2,.8,.2,1),background-color .4s}
+.apx-h[data-l=warn] .apx-f{background:var(--warn)}.apx-h[data-l=bad] .apx-f{background:var(--bad)}
+.apx-f::after{content:'';position:absolute;top:0;bottom:0;left:0;width:60px;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.55),transparent);
+  transform:translateX(-60px);animation:apxsheen 2.8s ease-in-out infinite}
+@keyframes apxsheen{60%,100%{transform:translateX(420px)}}
+.apx-m s{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:rgba(255,255,255,.3);
+  text-decoration:none;transition:background-color .3s}
+.apx-m s.on{background:#fff}
+.apx-tk{position:relative;height:13px;font-size:9.5px}
+.apx-tk span{position:absolute;top:1px;transform:translateX(-50%);transition:color .3s}
+.apx-tk span.on{color:var(--fg)}
+.apx-rows{position:relative;margin-top:6px}
+.apx-row{position:relative;height:28px;border-top:1px solid rgba(255,255,255,.05)}
+.apx-cur{position:absolute;left:-8px;right:-8px;top:0;height:28px;border-radius:6px;
+  background:rgba(63,185,80,.11);box-shadow:inset 3px 0 0 var(--ok);
+  transition:transform .6s cubic-bezier(.2,.8,.2,1),background-color .4s,box-shadow .4s;
+  animation:apxbreathe 2.6s ease-in-out infinite}
+.apx-cur[data-t=half],.apx-cur[data-t=two]{background:rgba(210,153,34,.13);box-shadow:inset 3px 0 0 var(--warn)}
+.apx-cur[data-t=one]{background:rgba(248,81,73,.13);box-shadow:inset 3px 0 0 var(--bad)}
+@keyframes apxbreathe{50%{opacity:.5}}
+.apx-mode{white-space:nowrap;overflow:hidden}
+.apx-mode b{color:var(--dim);font-weight:600;transition:color .4s}
+.apx-row.cur .apx-mode b,.apx-row.ask .apx-mode b{color:var(--fg)}
+.apx-mode span{margin-left:6px;font-size:10.5px}
+.apx-mode em{font-style:normal;margin-left:7px;font-size:9.5px;padding:1px 7px;border-radius:8px;
+  border:1px solid currentColor;color:var(--ok)}
+.apx-mode em:empty{display:none}
+.apx-row.ask .apx-mode em{color:var(--warn);animation:apxbreathe 1.1s ease-in-out infinite}
+.apx-c{display:flex;gap:6px;align-items:baseline;white-space:nowrap;overflow:hidden;transform-origin:left center;
+  transition:opacity .4s}
+.apx-c i{font-style:normal;width:12px;text-align:center;font-weight:700}
+.apx-ct{font-weight:600;transition:color .4s}
+.apx-cd{font-size:10.5px}
+.apx-c[data-s=no]{opacity:.62}.apx-c[data-s=off]{opacity:.4}
+.apx-c[data-s=ok] i,.apx-c[data-s=ok] .apx-ct{color:var(--ok)}
+.apx-c[data-s=warn] i,.apx-c[data-s=warn] .apx-ct{color:var(--warn)}
+.apx-c[data-s=bad] i,.apx-c[data-s=bad] .apx-ct{color:var(--bad)}
+.apx-c.pop{animation:apxpop .8s ease-out}
+@keyframes apxpop{0%{transform:scale(1);filter:brightness(1)}25%{transform:scale(1.14);filter:brightness(1.8)}
+  100%{transform:scale(1);filter:brightness(1)}}
+.apx-foot{margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.07);line-height:1.6}
+.apx-step{display:flex;gap:12px;align-items:center}
+.apx-st b,.apx-fz b{color:var(--fg);font-weight:600}
+.apx-bar{flex:0 0 170px;height:5px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
+.apx-bar i{display:block;height:100%;width:0;background:var(--ok);transition:width 1s linear}
+.apx-bar.warn i{background:var(--warn)}.apx-bar.hide{visibility:hidden}
+.apx-chip{display:inline-block;margin-left:8px;padding:0 8px;border-radius:9px;border:1px solid rgba(255,255,255,.12);
+  transition:color .3s,border-color .3s}
+.apx-chip.on{color:var(--bad);border-color:var(--bad);font-weight:600;animation:apxbreathe 1.1s ease-in-out infinite}
 .gscope{margin-left:8px;font-size:10px;text-transform:uppercase;
         letter-spacing:.5px;color:var(--warn);border:1px solid #4a3a12;
         border-radius:9px;padding:0 6px;vertical-align:1px}
@@ -31692,7 +31756,12 @@ async function loadGate(){
       // that holds everything would be noise.
       const scope = (r.blocked && r.pools)
         ? `<span class="gscope">${esc(r.scope)}</span>` : '';
-      const extra = (r.extra||[]).map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('');
+      // The Low Priority row on auto: the live figures go to the animated
+      // panel (paintApx) in place of their one-line summary.
+      const apx = r.name==='low priority' && (g.low_auto||{}).on;
+      const extra = (r.extra||[]).filter(x=>!(apx && x.indexOf('**Outside nuarr right now:**')===0))
+        .map(x=>`<div class="gx">${gxFmt(x)}</div>`).join('')
+        + (apx?'<div class="apxslot"></div>':'');
       return `<tr class="${r.blocked?'grow-hold':''}">
       <td class="gname"><span class="pill ${cls}" title="${esc(tip)}"
         ><span class="gdot"></span>${esc(r.label||r.name)}</span></td>
@@ -31709,8 +31778,157 @@ async function loadGate(){
   paintGateCfg(g.toggles||{});
   _lowTier = g.low_tier||'';
   _lowAuto = g.low_auto||null;
+  paintApx(_lowAuto);
   paintGateQuick(g.toggles||{});
   sizeGateCfg();
+}
+
+// ---- auto priority panel --------------------------------------------------
+// WHAT IS MET AND WHAT IS NOT, for every mode (Erik, 2026-12-05). Normal needs
+// all three figures under the Half marks; a stricter mode needs only one of
+// its three. The gate table is rewritten whenever any row's text changes, so
+// the panel is ONE node kept in a variable and moved back into its slot - its
+// bars keep their last width and glide to the new one.
+let _apxEl=null, _apxA=null, _apxAt=0, _apxMet={};
+const APX_T=['','half','two','one'];
+const APX_N={'':'Normal',half:'Half',two:'Two',one:'One'};
+const APX_W={'':'full counts',half:'half of every lane',two:'two at a time',one:'one at a time'};
+const APX_K=[['cpu','Processor'],['gpu','Graphics card'],['ram','Memory']];
+function apxBuild(){
+  const d=document.createElement('div'); d.className='apx';
+  d.innerHTML=`<div class="apx-g apx-head"><div class="apx-cap">Everything that is not nuarr, averaged over
+      30 s. Normal needs all three under the Half marks; a stricter mode needs only one.</div>`
+    + APX_K.map(([k,n])=>`<div class="apx-h" data-k="${k}"><div class="apx-n">${n} <b class="apx-v"></b></div>
+        <div class="apx-m"><i class="apx-f"></i><s style="left:40%"></s><s style="left:65%"></s><s style="left:85%"></s></div>
+        <div class="apx-tk"><span style="left:40%">Half</span><span style="left:65%">Two</span><span style="left:85%">One</span></div>
+      </div>`).join('')
+    + `</div><div class="apx-rows"><div class="apx-cur"></div>`
+    + APX_T.map(t=>`<div class="apx-g apx-row" data-t="${t}">
+        <div class="apx-mode"><b>${APX_N[t]}</b><span>${APX_W[t]}</span><em></em></div>`
+        + APX_K.map(([k])=>`<div class="apx-c" data-k="${k}"><i></i><span class="apx-ct"></span><span class="apx-cd"></span></div>`).join('')
+        + `</div>`).join('')
+    + `</div><div class="apx-foot"><div class="apx-step"><span class="apx-st"></span><div class="apx-bar"><i></i></div></div>
+        <div class="apx-fz"></div></div>`;
+  return d;
+}
+// the three marks sit at 40 / 65 / 85 % of every bar, whatever their values,
+// so the ticks line up across the three columns
+function apxPos(v,m){
+  const xs=[0,m[0],m[1],m[2],100], ps=[0,40,65,85,100];
+  v=Math.max(0,Math.min(100,v));
+  for(let i=1;i<5;i++) if(v<=xs[i]) return ps[i-1]+(ps[i]-ps[i-1])*(v-xs[i-1])/((xs[i]-xs[i-1])||1);
+  return 100;
+}
+function paintApx(A){
+  const slot=document.querySelector('#gate .apxslot');
+  if(!slot || !A || !A.on) return;
+  if(!_apxEl) _apxEl=apxBuild();
+  const moved=_apxEl.parentNode!==slot;
+  if(moved) slot.appendChild(_apxEl);
+  _apxA=A; _apxAt=Date.now();
+  // a node that was just put back needs a frame before its new values, or
+  // the transition has nothing to start from
+  if(moved) requestAnimationFrame(()=>requestAnimationFrame(apxDraw)); else apxDraw();
+}
+setInterval(()=>{ if(_apxEl && _apxEl.isConnected) apxDraw(); }, 1000);     // the countdowns tick between polls
+function apxDraw(){
+  const A=_apxA, el=_apxEl; if(!A || !el) return;
+  const M=A.marks||{}, T=A.tier||'', W=A.want||'', band=A.relax_band||0.8;
+  const gone=Math.max(0,(Date.now()-_apxAt)/1000);
+  const seen=A.gpu_seen!==false;
+  const val={cpu:+A.cpu||0, gpu:+A.gpu||0, ram:A.ram_free==null?100:+A.ram_free};
+  const mk=k=>APX_T.slice(1).map(t=>+((M[t]||[0,0,0])[k==='cpu'?0:k==='gpu'?1:2]));
+  const met=(k,m)=>k==='ram' ? val.ram<m : (k==='gpu'&&!seen ? false : val[k]>=m);
+  const put=(n,t)=>{ if(n.textContent!==t) n.textContent=t; };
+  const html=(n,t)=>{ if(n.dataset.k!==t){ n.dataset.k=t; n.innerHTML=t; } };
+  const num=x=>String(Math.round(x*10)/10);
+  const nm={cpu:'processor',gpu:'graphics card',ram:'memory'};
+  for(const [k] of APX_K){
+    const m=mk(k), h=el.querySelector('.apx-h[data-k="'+k+'"]'), off=(k==='gpu'&&!seen);
+    h.dataset.l = off?'off' : met(k,m[2])?'bad' : met(k,m[0])?'warn' : 'ok';
+    put(h.querySelector('.apx-v'), off?'not measurable'
+        : k==='ram'?Math.round(val.ram)+' % free' : Math.round(val[k])+' %');
+    const p = off?0 : k==='ram'?apxPos(100-val.ram,m.map(x=>100-x)) : apxPos(val[k],m);
+    h.querySelector('.apx-f').style.width=p.toFixed(1)+'%';
+    const ticks=h.querySelectorAll('.apx-m s'), labs=h.querySelectorAll('.apx-tk span');
+    m.forEach((x,i)=>{ const on=met(k,x); ticks[i].classList.toggle('on',on); labs[i].classList.toggle('on',on); });
+  }
+  const ti=APX_T.indexOf(T), wi=APX_T.indexOf(W), short=[];
+  el.querySelectorAll('.apx-row').forEach((row,ri)=>{
+    const t=row.dataset.t, cur=(t===T), ask=(t===W && W!==T);
+    row.classList.toggle('cur',cur); row.classList.toggle('ask',ask);
+    put(row.querySelector('.apx-mode em'), cur?'in force':ask?(wi>ti?'asked for':'figures fit this'):'');
+    row.querySelectorAll('.apx-c').forEach(c=>{
+      const k=c.dataset.k, m=mk(k), off=(k==='gpu'&&!seen), u=(k==='ram'?' % free':' %');
+      let ok, txt, note='', st;
+      if(!t){                                     // Normal: under every Half mark
+        ok=off ? true : !met(k,m[0]);
+        txt=(k==='ram'?'at least '+num(m[0]):'under '+num(m[0]))+u;
+        note=off?'not measurable' : ok?'' : 'not met';
+        st=off?'off':ok?'ok':'no';
+      }else{
+        const x=m[ri-1];
+        ok=met(k,x);
+        txt=(k==='ram'?'under '+num(x):num(x))+(k==='ram'?u:' % or more');
+        st=off?'off':ok?(t==='one'?'bad':'warn'):'no';
+        if(off) note='not measurable';
+        else if(ok) note='met';
+        else note=k==='ram' ? Math.ceil(val.ram-x)+' above' : Math.ceil(x-val[k])+' short';
+        if(cur && !off && !ok){                   // what it takes to let go of this mode
+          const rel=k==='ram'?x/band:x*band;
+          const clear=k==='ram'?val.ram>=rel:val[k]<rel;
+          note=(clear?'clear of ':'needs '+(k==='ram'?'':'under '))+num(rel)+(k==='ram'?' %':u);
+          if(!clear) short.push(nm[k]+' '+num(val[k])+u+' (needs '+(k==='ram'?'at least ':'under ')+num(rel)+u+')');
+        }else if(cur && ok){
+          note='met - holds it';
+          short.push(nm[k]+' '+num(val[k])+u);
+        }
+      }
+      c.dataset.s=st;
+      put(c.firstElementChild, ok?'✓':'○');
+      put(c.querySelector('.apx-ct'), txt);
+      put(c.querySelector('.apx-cd'), note);
+      const key=t+'/'+k;
+      if(_apxMet[key]!==undefined && _apxMet[key]!==ok){
+        c.classList.remove('pop'); void c.offsetWidth; c.classList.add('pop');
+      }
+      _apxMet[key]=ok;
+    });
+  });
+  const hl=el.querySelector('.apx-cur');
+  hl.dataset.t=T; hl.style.transform='translateY('+(Math.max(0,ti)*28)+'px)';
+  // what happens next, with its clock
+  const fmt=x=>x>=60 ? Math.floor(x/60)+' min '+String(Math.floor(x%60)).padStart(2,'0')+' s' : Math.ceil(x)+' s';
+  const bar=el.querySelector('.apx-bar'); let msg, frac=null, warn=false;
+  if(wi>ti){
+    const tot=+A.tighten_s||15, left=Math.max(0,(A.tighten_in==null?tot:+A.tighten_in)-gone);
+    msg='Giving way to <b>'+APX_N[W]+'</b> in '+fmt(left)+' - a stricter mode has to be asked for '+tot+' s in a row';
+    frac=1-left/tot; warn=true;
+  }else if(ti>0){
+    const tot=+A.relax_s||180, back=APX_N[APX_T[ti-1]];
+    if(A.calm){
+      const left=Math.max(0,(+A.relax_in||0)-gone);
+      msg='Back to <b>'+back+'</b> in '+fmt(left)+' - every figure is clear of the '+APX_N[T]+' marks by a fifth';
+      frac=1-left/tot;
+    }else{
+      msg='Holding <b>'+APX_N[T]+'</b> - a step back to '+back+' needs '+Math.round(tot/60)
+        +' minutes with every figure a fifth clear of its mark'+(short.length?'; not there: '+esc(short.join(', ')):'');
+      frac=0; warn=true;
+    }
+  }else{
+    msg='Steady on <b>Normal</b> - all three figures are under the Half marks, so nothing is narrowed';
+  }
+  html(el.querySelector('.apx-st'), msg);
+  bar.classList.toggle('hide', frac===null); bar.classList.toggle('warn', warn);
+  bar.firstElementChild.style.width=(100*Math.max(0,Math.min(1,frac||0))).toFixed(1)+'%';
+  // the real-time freeze reads this second, not the average
+  const N=A.now||{}, lv=+((A.freeze||{}).level||0), one=M.one||[75,75], two=M.two||[55,50];
+  html(el.querySelector('.apx-fz'),
+    'Pausing jobs that already run looks at <b>this second</b>: processor '+Math.round(N.cpu||0)+' %, graphics card '
+    + (seen?Math.round(N.gpu||0)+' %':'not measurable')+', whole machine '+Math.round(N.box||0)+' %'
+    + '<span class="apx-chip'+(lv===1?' on':'')+'">'+(lv===1?'pausing the newest half':'newest half')+': card at '+two[1]
+    + ' %, or processor at '+two[0]+' % with the machine at 90 %</span>'
+    + '<span class="apx-chip'+(lv>=2?' on':'')+'">'+(lv>=2?'pausing all':'all')+': processor at '+one[0]+' % or card at '+one[1]+' %</span>');
 }
 
 // A gate line may carry **bold** and [[ok|...]] / [[warn|...]] / [[bad|...]]
