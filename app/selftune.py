@@ -13,7 +13,9 @@ so time of day cannot favour one. A window starts after a warm-up (the jobs
 already running finish under the old value) and only counts if the queue had
 work waiting for at least BUSY_MIN of its minutes - nothing paused, nobody's
 playback holding a job, low-priority mode not halving the lane. An idle
-window says nothing about speed and is thrown away and run again.
+window says nothing about speed: it is cut short, the present value goes back,
+and the trial waits for the lane to be busy again (2026-12-05). A trial also
+only STARTS once its lane has been busy five minutes running.
 
 THE SCORE IS VIDEO ADVANCED PER BUSY MINUTE, sampled live from the running
 jobs each minute (see _sample - finished-job counts were far too noisy), a
@@ -59,7 +61,17 @@ REVISIT_S = 7 * 86400          # every setting is looked at again after a week
 # gave up on 12-02/03 because auto priority was wrongly holding the queue at
 # one job - so waiting a week for it only loses the week.
 RETRY_STARVED_S = 2 * 3600
-MAX_DISCARDS = 6               # this many idle windows in a row: give the setting up for now
+MAX_DISCARDS = 6               # (history) idle windows in a row before giving up - replaced by waiting
+# WAIT FOR WORK (Erik, 2026-12-05). Seven passes in three days and not one
+# measurement: each started on the clock, changed the setting, sat through
+# six idle windows and gave up - the library is fully converted, so the lanes
+# fill only in bursts. A trial now starts when its lane HAS BEEN busy for
+# READY_MINS minutes, an idle window is cut at once and the trial paused with
+# its measurements (the present value goes back while it waits), and a paused
+# trial gives way to another due setting after PAUSE_SWITCH_S.
+READY_MINS = 5
+PAUSE_SWITCH_S = 6 * 3600
+PAUSE_DROP_S = 7 * 86400
 TICK_S = 60.0
 HISTORY_KEEP = 60
 
@@ -110,6 +122,7 @@ def _state() -> dict:
     s.setdefault("visits", {})
     s.setdefault("epochs", [])
     s.setdefault("starved", [])
+    s.setdefault("measured", {})          # key -> when a trial last reached a verdict
     return s
 
 
@@ -239,24 +252,67 @@ def _work(pool: str, t0: float, t1: float) -> dict:
 
 # ------------------------------------------------------------- the plan ----
 def _start_knob(s: dict, now: float) -> None:
-    # A RETRY PASS only revisits the settings that could not be measured;
-    # the ones that were measured keep their week.
-    if s.get("retry_only") and s.get("starved"):
-        for _ in range(len(KNOBS)):
-            if KNOBS[s["knob"] % len(KNOBS)]["key"] in s["starved"]:
-                break
-            s["knob"] = (s["knob"] + 1) % len(KNOBS)
+    """Begin a trial of s["knob"]. Called only when its lane is busy (_ready)."""
     knob = KNOBS[s["knob"] % len(KNOBS)]
     base = _get(knob["key"])
-    cands = sorted({max(knob["lo"], min(knob["hi"], base + d)) for d in (-1, 0, 1)})
+    cands = _cands(knob, base)
     if base not in cands:                       # set by hand outside the bounds: leave it alone
         _log(s, knob, base, base, f"left alone - {base} is outside what the tuner tries "
                                   f"({knob['lo']}-{knob['hi']})")
+        s["measured"][knob["key"]] = now
         _next_knob(s, now)
         return
     s.update(phase="trial", base=base, cands=cands, round=1, order=_shuffled(cands),
-             epochs=[], discards=0, applied=None, cur=None)
+             epochs=[], discards=0, applied=None, cur=None, paused_at=0.0)
     _begin_epoch(s, now)
+
+
+def _cands(knob: dict, base: int) -> list:
+    return sorted({max(knob["lo"], min(knob["hi"], base + d)) for d in (-1, 0, 1)})
+
+
+def _need(key: str, cands: list) -> int:
+    """Jobs the lane must have running for a minute to count: the lowest value
+    under test; for the search slots, enough encodes for searches to compete."""
+    return (min(_get("encode_workers"), max(cands)) if key == "vmaf_searches" else min(cands))
+
+
+def _due(s: dict, key: str, now: float) -> bool:
+    return now - float((s.get("measured") or {}).get(key) or 0) >= REVISIT_S
+
+
+_READY: dict = {}                                 # key -> busy minutes in a row (not saved)
+
+
+def _ready(key: str, base: int) -> bool:
+    """Has this setting's lane been busy READY_MINS minutes running, at the
+    present value? Counted once a tick."""
+    knob = _BY_KEY[key]
+    try:
+        ok = base in _cands(knob, base) and len(_cands(knob, base)) > 1 and \
+            _busy_now(knob["pool"], key, base, _need(key, _cands(knob, base)))
+    except Exception:                                            # noqa: BLE001
+        ok = False
+    _READY[key] = (_READY.get(key, 0) + 1) if ok else 0
+    return _READY[key] >= READY_MINS
+
+
+def _pause(s: dict, now: float, why: str) -> None:
+    """The lane ran dry: put the present value back and wait with what has been
+    measured. The window in flight is not counted."""
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    if _get(knob["key"]) != s["base"]:
+        _set(knob["key"], s["base"])
+    s.update(phase="wait", cur=None, applied=s["base"], paused_at=now, pause_why=why)
+    _READY[knob["key"]] = 0
+
+
+def _drop_trial(s: dict, now: float, why: str) -> None:
+    knob = KNOBS[s["knob"] % len(KNOBS)]
+    if s.get("base") is not None and _get(knob["key"]) != s["base"]:
+        _set(knob["key"], s["base"])
+    _log(s, knob, s.get("base"), s.get("base"), why)
+    s.update(phase="rest", cur=None, applied=None, epochs=[], next_at=now)
 
 
 def _shuffled(c: list) -> list:
@@ -277,24 +333,10 @@ def _begin_epoch(s: dict, now: float) -> None:
 
 
 def _next_knob(s: dict, now: float) -> None:
+    """A trial is over: rest, then whichever due setting's lane fills first."""
     s["knob"] = (s["knob"] + 1) % len(KNOBS)
-    s.update(phase="rest", cur=None, applied=None)
-    starved = s.get("starved") or []
-    if s.get("retry_only") and starved:
-        # still on a retry pass: on to the next unmeasured one, if any is left
-        later = [i for i in range(s["knob"], len(KNOBS)) if KNOBS[i]["key"] in starved]
-        if later and s["knob"] != 0:
-            s["knob"] = later[0]
-            s["next_at"] = now + REST_BETWEEN_S
-            return
-        s["knob"] = 0
-    if s["knob"] == 0:
-        # after the last setting: a week - or two hours when one of them could
-        # not be measured, and then only that one is tried
-        s["retry_only"] = bool(starved)
-        s["next_at"] = now + (RETRY_STARVED_S if starved else REVISIT_S)
-    else:
-        s["next_at"] = now + REST_BETWEEN_S
+    s.update(phase="rest", cur=None, applied=None, retry_only=False, starved=[])
+    s["next_at"] = now + REST_BETWEEN_S
 
 
 def _end_knob(s: dict, now: float, keep: int, why: str, scores: dict, adopted: bool,
@@ -307,6 +349,8 @@ def _end_knob(s: dict, now: float, keep: int, why: str, scores: dict, adopted: b
         _set(knob["key"], keep)
     _log(s, knob, base, keep, why, scores, undoable=adopted)
     s["visits"][knob["key"]] = now
+    if not starved:
+        s["measured"][knob["key"]] = now
     _next_knob(s, now)
 
 
@@ -379,13 +423,8 @@ def _close_epoch(s: dict, now: float) -> None:
          "busy": c["busy"], "mins": c["mins"], "kept": kept, **m}
     s["epochs"].append(e)
     if not kept:
-        s["discards"] = s.get("discards", 0) + 1
-        if s["discards"] >= MAX_DISCARDS:
-            _end_knob(s, now, s["base"], "the queue was not busy enough to measure - "
-                                         "kept the present value, will try again in two hours",
-                      {}, False, starved=True)
-            return
-        _begin_epoch(s, now)                    # same value again
+        # not a verdict on the setting: wait for work, then this value again
+        _pause(s, now, "the lane was not busy enough in this window")
         return
     s["discards"] = 0
     # A CANDIDATE THAT BREAKS THINGS stops at once: three or more failures
@@ -421,23 +460,68 @@ def _tick_locked() -> None:
     if not enabled():
         return
     if s["phase"] == "rest":
-        if now >= float(s.get("next_at") or 0):
+        if now < float(s.get("next_at") or 0):
+            return
+        # WHICHEVER DUE SETTING'S LANE IS BUSY. Every due one is looked at each
+        # minute (so each keeps its own run of busy minutes); the first that
+        # has been busy READY_MINS minutes is tried. Nothing is changed while
+        # none is.
+        pick = None
+        for i in range(len(KNOBS)):
+            k = (s["knob"] + i) % len(KNOBS)
+            key = KNOBS[k]["key"]
+            if not _due(s, key, now):
+                continue
+            try:
+                base = _get(key)
+            except Exception:                                    # noqa: BLE001
+                continue
+            if _ready(key, base) and pick is None:
+                pick = k
+        if pick is not None:
+            s["knob"] = pick
             _start_knob(s, now)
             _save(s)
         return
     knob = KNOBS[s["knob"] % len(KNOBS)]
-    c = s.get("cur")
-    if not c:
-        _start_knob(s, now)
-        _save(s)
-        return
     # YOUR HAND WINS. A value that is not the one the tuner set was set by a
     # person: the trial ends there and that value stays.
     have = _get(knob["key"])
     if s.get("applied") is not None and have != s["applied"]:
         _log(s, knob, s["applied"], have, f"you set {have} by hand - trial stopped, your value stays")
         s["visits"][knob["key"]] = now
+        s["measured"][knob["key"]] = now
+        s["epochs"] = []
         _next_knob(s, now)
+        _save(s)
+        return
+    if s["phase"] == "wait":
+        paused = now - float(s.get("paused_at") or now)
+        if _ready(knob["key"], s["base"]):
+            s["phase"] = "trial"
+            _begin_epoch(s, now)                # the value that was under way, again
+            _save(s)
+            return
+        if paused > PAUSE_DROP_S:
+            _drop_trial(s, now, "the lane stayed quiet for a week - the unfinished trial was dropped; "
+                                "it starts over when there is work")
+            _save(s)
+            return
+        if paused > PAUSE_SWITCH_S:
+            for i in range(1, len(KNOBS)):
+                k = (s["knob"] + i) % len(KNOBS)
+                key = KNOBS[k]["key"]
+                if _due(s, key, now) and _ready(key, _get(key)):
+                    _drop_trial(s, now, f"the lane has been quiet for {int(paused // 3600)} hours and "
+                                        f"{KNOBS[k]['label']} has work - this trial starts over later")
+                    s["knob"] = k
+                    _start_knob(s, now)
+                    _save(s)
+                    return
+        return
+    c = s.get("cur")
+    if not c:
+        _pause(s, now, "restarted")
         _save(s)
         return
     adv = _sample(knob["pool"])
@@ -445,38 +529,40 @@ def _tick_locked() -> None:
         return
     c["mins"] += 1
     # only a fair minute counts, its work and its minute both
-    # the lane must be full to the lowest value under test; for the search
-    # slots, enough encodes must be in flight for searches to compete
-    need = (min(_get("encode_workers"), max(s["cands"])) if knob["key"] == "vmaf_searches"
-            else min(s["cands"]))
-    if _busy_now(knob["pool"], knob["key"], c["value"], need):
+    if _busy_now(knob["pool"], knob["key"], c["value"], _need(knob["key"], s["cands"])):
         c["busy"] += 1
         c["work"] = float(c.get("work") or 0.0) + adv
+    # A WINDOW THAT CAN NO LONGER MAKE THE BUSY SHARE IS CUT NOW, not sat out.
+    total = max(1.0, (c["end"] - c["warm_until"]) / 60.0)
+    if c["mins"] - c["busy"] > (1.0 - BUSY_MIN) * total:
+        _pause(s, now, "the lane ran out of work")
+        _save(s)
+        return
     if now >= c["end"]:
         _close_epoch(s, now)
     _save(s)
 
 
 def boot() -> None:
-    """After a restart the window in flight is started again (its jobs died)."""
+    """After a restart the window in flight is void (its jobs died): the trial
+    waits, at the present value, until the lane is busy again."""
     s = _state()
-    # ONE-OFF CARRY-OVER (2026-12-03): a state saved before RETRY_STARVED_S
-    # existed has no "starved" list. Work it out from the history, and bring a
-    # week-long rest forward to the two-hour retry.
-    if "starved_seeded" not in s:
-        last = {}
+    # ONE-OFF (2026-12-05): states from before "wait for work". Nothing was
+    # ever measured by a pass that ended "not busy enough", so those settings
+    # are simply due; the two-hour retry clock is gone.
+    if "wait_seeded" not in s:
+        s["wait_seeded"] = True
+        s["measured"] = {}
         for h in s["history"]:
-            last[h.get("key")] = h.get("why") or ""
-        s["starved"] = [k["key"] for k in KNOBS
-                        if last.get(k["key"], "").startswith("the queue was not busy enough")]
-        s["starved_seeded"] = True
-        if s["starved"] and s["phase"] == "rest":
-            s["retry_only"] = True
-            s["knob"] = 0
-            s["next_at"] = min(float(s.get("next_at") or 0), time.time() + 600)
+            why = h.get("why") or ""
+            if why.startswith(("no other value", "you set", "left alone")) or "adopted" in why:
+                s["measured"][h.get("key")] = h.get("at")
+        s.update(starved=[], retry_only=False)
+        if s["phase"] == "rest":
+            s["next_at"] = 0.0
         _save(s)
-    if s["phase"] == "trial" and s.get("cur") and enabled():
-        _begin_epoch(s, time.time())
+    if s["phase"] == "trial" and enabled():
+        _pause(s, time.time(), "nuarr restarted")
         _save(s)
 
 
@@ -504,12 +590,12 @@ def set_on(on: bool) -> dict:
 def _set_on(on: bool) -> None:
     s = _state()
     kv_set(KV_ON, "1" if on else "0")
-    if not on and s["phase"] == "trial":
+    if not on and s["phase"] in ("trial", "wait"):
         knob = KNOBS[s["knob"] % len(KNOBS)]
         if s.get("base") is not None and _get(knob["key"]) != s["base"]:
             _set(knob["key"], s["base"])
         _log(s, knob, s.get("applied"), s.get("base"), "tuner switched off - present value put back")
-        s.update(phase="rest", cur=None, applied=None, next_at=time.time() + REST_BETWEEN_S)
+        s.update(phase="rest", cur=None, applied=None, epochs=[], next_at=time.time() + REST_BETWEEN_S)
         _save(s)
     elif on and s["phase"] == "rest":
         s["next_at"] = min(float(s.get("next_at") or 0), time.time() + 120)
@@ -529,14 +615,26 @@ def _undo(hid: int) -> dict:
     knob = _BY_KEY.get(h["key"])
     if not knob:
         return {"ok": False, "message": "unknown setting"}
-    if s["phase"] == "trial" and KNOBS[s["knob"] % len(KNOBS)]["key"] == knob["key"]:
-        s.update(phase="rest", cur=None, applied=None, next_at=time.time() + REST_BETWEEN_S)
+    if s["phase"] in ("trial", "wait") and KNOBS[s["knob"] % len(KNOBS)]["key"] == knob["key"]:
+        s.update(phase="rest", cur=None, applied=None, epochs=[], next_at=time.time() + REST_BETWEEN_S)
     _set(knob["key"], int(h["from"]))
     h["undoable"] = False
     _log(s, knob, h["to"], h["from"], "undone from the page")
     s["visits"][knob["key"]] = time.time()
+    s["measured"][knob["key"]] = time.time()
     _save(s)
     return {"ok": True, "message": f"{knob['label']} back to {h['from']}"}
+
+
+def _wait_need(knob: dict, base) -> str:
+    """'3 encodes running with more waiting, 5 minutes in a row' - what starts a trial."""
+    try:
+        b = _get(knob["key"]) if base is None else int(base)
+        n = _need(knob["key"], _cands(knob, b))
+    except Exception:                                            # noqa: BLE001
+        n = knob["lo"]
+    lane = {"encode": "encode", "subtiming": "subtitle timing job"}.get(knob["pool"], knob["pool"])
+    return f"{n} {lane}{'s' if n != 1 else ''} running with more waiting, {READY_MINS} minutes in a row"
 
 
 def status() -> dict:
@@ -555,18 +653,24 @@ def status() -> dict:
             prog = f"{c['busy']} of {c['mins']} minutes busy, window ends {time.strftime('%H:%M', time.localtime(c['end']))}"
         line = (f"Trying {knob['label']} = {c['value']} (round {s['round']} of {ROUNDS}; "
                 f"your value {s['base']}; testing {', '.join(map(str, s['cands']))}) - {prog}.")
+    elif s["phase"] == "wait":
+        done = sum(1 for e in (s.get("epochs") or []) if e.get("kept"))
+        line = (f"Waiting for work to carry on testing {knob['label']} ({done} window"
+                f"{'s' if done != 1 else ''} measured so far; needs {_wait_need(knob, s.get('base'))}). "
+                f"Your value {s.get('base')} is in force meanwhile.")
     else:
-        nxt = KNOBS[s["knob"] % len(KNOBS)]
-        if s.get("retry_only") and s.get("starved"):
-            for i in range(len(KNOBS)):
-                k = KNOBS[(s["knob"] + i) % len(KNOBS)]
-                if k["key"] in s["starved"]:
-                    nxt = k
-                    break
-        line = (f"Resting. Next: {nxt['label']}"
-                + (" (again - it could not be measured last time)"
-                   if nxt["key"] in (s.get("starved") or []) else "") + " at "
-                f"{time.strftime('%a %H:%M', time.localtime(float(s.get('next_at') or now)))}.")
+        due = [k for k in KNOBS if _due(s, k["key"], now)]
+        if now < float(s.get("next_at") or 0):
+            line = ("Resting until "
+                    f"{time.strftime('%a %H:%M', time.localtime(float(s.get('next_at') or now)))}.")
+        elif due:
+            line = ("Waiting for a busy queue - nothing is changed until then. To test: "
+                    + "; ".join(f"{k['label']} (needs {_wait_need(k, None)})" for k in due) + ".")
+        else:
+            nxt = min(KNOBS, key=lambda k: float((s.get("measured") or {}).get(k["key"]) or 0))
+            at = float((s.get("measured") or {}).get(nxt["key"]) or 0) + REVISIT_S
+            line = (f"Every setting has been measured. Next look: {nxt['label']} from "
+                    f"{time.strftime('%a %d %b', time.localtime(at))}.")
     knobs = []
     for k in KNOBS:
         try:
@@ -576,7 +680,7 @@ def status() -> dict:
         knobs.append({"key": k["key"], "label": k["label"], "value": v, "lo": k["lo"], "hi": k["hi"],
                       "visited": s["visits"].get(k["key"])})
     eps = []
-    if s["phase"] == "trial":
+    if s["phase"] in ("trial", "wait"):
         for e in s.get("epochs") or []:
             eps.append({"value": e["value"], "round": e["round"], "kept": e["kept"],
                         "busy": e["busy"], "mins": e["mins"], "jobs": e["jobs"], "failed": e["failed"],

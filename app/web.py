@@ -24010,6 +24010,18 @@ function renderSelfUse(s){
   cb.style.color = c;
   const rb=document.querySelector('#suRamBtn b');
   rb.firstChild.nodeValue = ram;
+  // THE MEMORY FIGURE GETS A LEVEL COLOUR TOO (Erik, 2026-12-05), on the same
+  // rule as the processor: Nuarr's share of the machine, green under a
+  // quarter, amber to 60 %, red above. The "box" part beside it turns amber
+  // and red where auto priority starts stepping down for memory (under 10 %
+  // and under 6 % free), so the chip warns before the queue narrows.
+  { const tot=(s.ram_total_gb||0)*1024, share=tot? n.ram_mb/tot*100 : 0;
+    const rc = share>=60 ? 'var(--bad)' : share>=25 ? 'var(--warn)' : 'var(--ok)';
+    if(rb.style.color!==rc) rb.style.color = rc;
+    const be=document.getElementById('suRamBox');
+    if(be){ const free = s.ram_total_gb ? 100*(1 - (s.ram_used_gb||0)/s.ram_total_gb) : 100;
+      const bc = free<6 ? 'var(--bad)' : free<10 ? 'var(--warn)' : '';
+      if(be.style.color!==bc) be.style.color = bc; } }
   // AND THE WHOLE MACHINE BESIDE EACH (2026-11-27): nuarr's share first, the
   // box after it, so "17% cpu" can be read against a box at 30% or at 95%
   // without opening the panel. Written into a text node that is already
