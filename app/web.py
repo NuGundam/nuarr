@@ -19957,10 +19957,28 @@ let _libLeft=null, _libLeftT=null;
 async function loadLibLeft(){
   clearTimeout(_libLeftT);
   if(!_libOpen) return;
-  try{ _libLeft=await (await fetch('/api/backlog')).json(); paintLibBox(); }catch(_){ }
+  try{ _libLeft=await (await fetch('/api/backlog')).json(); paintLibBox(); paintTodoChip(); }catch(_){ }
   _libLeftT=setTimeout(loadLibLeft, 30000);
 }
 function closeLib(){ if(_libOpen){ _libOpen=false; paintLibBox(); } }
+// the header's "to do" chip: same list, fetched every two minutes while the
+// page is visible (the server keeps it a minute; the dub count fifteen)
+function paintTodoChip(){
+  const b=document.querySelector('#suTodoBtn b'), s=document.getElementById('suTodoSys');
+  if(!b || !s) return;
+  const lr=(_libLeft||{}).rows||[];
+  if(!lr.length){ b.textContent='—'; return; }
+  const tot=lr.reduce((n,r)=>n+(r.n||0),0), ns=lr.filter(r=>r.n).length;
+  b.textContent=tot?fmt(tot):'✓';
+  b.style.color=tot?'var(--acc)':'var(--ok)';
+  s.textContent=tot?` · ${ns} system${ns===1?'':'s'}`:' · all caught up';
+}
+async function loadTodoChip(){
+  if(_libOpen) return;                     // the popover's own loader is fetching
+  try{ _libLeft=await (await fetch('/api/backlog')).json(); }catch(_){ return; }
+  paintTodoChip();
+}
+setTimeout(()=>{ loadTodoChip(); poll(loadTodoChip,120000); }, 3000);
 document.addEventListener('click', ()=>closeLib());
 function paintLibSum(s, tf){
   _libLast=s;
@@ -24080,6 +24098,13 @@ function renderSelfUse(s){
     +           '<span class="caret" id="suSysCaret">▸</span></button>'
     +   '<div class="procpop" id="suSysPop" onclick="event.stopPropagation()"></div>'
     + '</span>'
+    // LEFT TO DO ACROSS EVERY SYSTEM (Erik, 2026-12-06), the figure from the
+    // library popover's list. Opens that list.
+    + '<span class="suwrap">'
+    +   '<button class="procbtn" id="suTodoBtn" title="what every system still has to do, across the library - click for the list"'
+    +           ' onclick="toggleLib(event)"><b>—</b> <span class="mult">to do</span>'
+    +           '<span class="mult subox" id="suTodoSys"> </span></button>'
+    + '</span>'
     + '<span class="suwrap" id="suWrap">'
     +   '<button class="procbtn" id="suProcBtn" title="what Nuarr is running"'
     +           ' onclick="toggleProcs(event)"><b>—</b>'
@@ -24089,6 +24114,7 @@ function renderSelfUse(s){
     +   '<div class="procpop" id="procPop" onclick="event.stopPropagation()"></div>'
     + '</span>';
     _suBuilt=true;
+    try{ paintTodoChip(); }catch(_){ }
   }
   const ram = n.ram_mb>=1024 ? (Math.round(n.ram_mb/102.4)/10)+' GB'
                              : Math.round(n.ram_mb)+' MB';
