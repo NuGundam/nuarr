@@ -22209,6 +22209,7 @@ function runTileFeed(live){
   _runJobs=rows; _runPaintAt=Date.now();
   _runN=rows.length;
   if(!rows.length){ _runSub='nothing running'; runTilePaint(); return; }
+  const npz=rows.filter(r=>r.paused_for_viewer||r.paused_for_cap||r.paused_for_others||r.paused_for_load).length;
   // ALL OF IT, NOT THE FRONT RUNNER. The jobs run side by side, so the whole
   // set is done when the slowest one is - the longest time left, marked ~ if
   // any of it is worked out from progress or a job has no estimate yet.
@@ -22218,6 +22219,7 @@ function runTileFeed(live){
     _runSub=`all done in ${rough?'~':''}${hms(Math.max(...etas))}`
       +(etas.length<rows.length?` <span class="dim">· ${rows.length-etas.length} still estimating</span>`:'');
   }else _runSub='estimating time left…';
+  if(npz) _runSub+=` <span style="color:var(--warn)">· ${npz} paused</span>`;
   runTilePaint();
 }
 function runTilePaint(){
@@ -22237,8 +22239,18 @@ function runPanelPaint(){
     b.innerHTML='<div class="dim" style="padding:14px">nothing running right now</div>';
     return;
   }
-  b.innerHTML=_runJobs.map(w=>{
-    const c=poolColor(w.pool||'');
+  // PAUSED JOBS ARE MARKED (Erik, 2026-12-06): a frozen job is still in the
+  // running list and looked exactly like a working one. It gets an amber tag
+  // with the reason, a dimmed bar, and sorts below the ones doing work.
+  const why=w=>w.paused_for_viewer?'paused for a viewer':w.paused_for_cap?'paused - over the auto priority cap'
+    :w.paused_for_others?'paused - other programs busy':w.paused_for_load?'paused for disk load':'';
+  const jobs=_runJobs.slice().sort((a,b)=>(why(a)?1:0)-(why(b)?1:0));
+  const np=jobs.filter(why).length;
+  b.innerHTML=(np?`<div class="dim" style="padding:7px 14px;border-bottom:1px solid var(--line);font-size:11.5px">
+      <b style="color:var(--fg)">${jobs.length-np}</b> working · <b style="color:var(--warn)">${np}</b> paused</div>`:'')
+   + jobs.map(w=>{
+    const pz=why(w);
+    const c=pz?'var(--warn)':poolColor(w.pool||'');
     const pct=Math.round((w.progress||0)*100);
     // Two clocks, deliberately. eta_s is the encoder's own estimate and is
     // absent early on; elapsed always exists. Showing only the first leaves a
@@ -22252,17 +22264,19 @@ function runPanelPaint(){
     const sub=(w.sub_ocr_active||w.pool==='subocr')&&w.sub_ocr_stage
       ? `<div class="dim" style="font-size:10.5px">${
            stageMarkup(w.sub_ocr_stage)}</div>`:'';
-    return `<div style="padding:8px 14px;border-bottom:1px solid var(--line)">
+    const pc=poolColor(w.pool||'');
+    return `<div style="padding:8px 14px;border-bottom:1px solid var(--line)${pz?';background:rgba(210,153,34,.05)':''}">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <span class="pill" style="color:${c};border-color:${c};background:${c}14;
+        <span class="pill" style="color:${pc};border-color:${pc};background:${pc}14;
           font-size:10.5px;padding:1px 8px">${esc(w.pool||w.kind||'')}</span>
-        <b style="font-size:12px">${esc(w.title||'')}</b>
+        <b style="font-size:12px${pz?';opacity:.75':''}">${esc(w.title||'')}</b>
+        ${pz?`<span class="pill" style="color:var(--warn);border-color:var(--warn);font-size:10.5px;padding:1px 8px">⏸ ${esc(pz)}</span>`:''}
         <span class="dim" style="font-size:11px;margin-left:auto;white-space:nowrap">
           ${pct}% · ${esc(eta)}</span>
       </div>
       <div style="height:4px;border-radius:2px;background:#1e242c;margin-top:5px;
                   overflow:hidden">
-        <div style="height:100%;width:${pct}%;background:${c};
+        <div style="height:100%;width:${pct}%;background:${c};${pz?'opacity:.5;':''}
                     border-radius:2px;transition:width 1.05s linear"></div>
       </div>
       <div class="dim" style="font-size:10.5px;margin-top:3px">
