@@ -262,6 +262,104 @@ def burned_english(src, ffmpeg, duration, frames=24):
 
 
 # ------------------------------------------------------------ speech ------
+# BATCHED FIRST, ONE AT A TIME WHERE IT CAME BACK WEAK (2026-12-07).
+# The stretches used to go to Whisper one by one; faster-whisper's batched
+# pipeline takes them sixteen at a time on the same loaded model. A/B on 8
+# files (_tmp/whisper_ab.py): the first pass 2.0x faster, 97.5-99.7 % of words
+# the same - but 9 of 1,952 lines came back cut short ("Well," for a whole
+# sentence), never the other way: the batched pass has no temperature
+# fallback. So a stretch whose batched answer looks weak - few words for its
+# length, a low-confidence or cut-off segment, nothing at all from a long
+# stretch - is asked again the old way and the old answer is kept.
+# The gaps pass stays one at a time: its clips are few and short, and batching
+# them measured no faster.
+# ENGLISH AUDIO ONLY. Confirmation run (_tmp/whisper_ab2.py, 11 files): English
+# 1.67x with 82 of 1,693 stretches asked again and 1 line cut short (was 9);
+# Japanese -> English only 1.21x - translation scores lower, a quarter of the
+# stretches were asked again, one file came out slower - so translation stays
+# one at a time.
+LISTEN_BATCH = os.environ.get("NUARR_SUBMAKE_SEQ", "") != "1"
+BATCH_SIZE = 16
+WEAK_WPS = 0.9            # words a second below which a stretch of 3 s+ is asked again
+WEAK_LOGPROB = -0.8
+
+
+def _one_stretch(m, audio, s, e, wlang, task, good):
+    a, b = int(max(0, s - 0.15) * 16000), int((e + 0.15) * 16000)
+    segs, _ = m.transcribe(audio[a:b], language=wlang, task=task, beam_size=5,
+                           condition_on_previous_text=False, vad_filter=False,
+                           initial_prompt=_names_prompt())
+    segs = [x for x in segs if not _leak(x.text)]
+    # EACH SEGMENT ON ITS OWN. One mumbled clause used to throw away the
+    # whole stretch - up to UTT_MAX_S of dialogue - with it.
+    return " ".join(x.text.strip() for x in segs if good(x)).strip()
+
+
+def _weak(segs, text, s, e):
+    dur = e - s
+    n = len(text.split())
+    if not text:
+        return dur >= 1.5
+    if dur >= 3.0 and n / dur < WEAK_WPS:
+        return True
+    if text.endswith(("-", "\u2014")):
+        return True
+    return any(x.avg_logprob < WEAK_LOGPROB for x in segs)
+
+
+def listen_stretches(m, audio, utt, wlang, task, good, stats=None):
+    """[[start, end, text]] for the speech stretches - see LISTEN_BATCH."""
+    out = []
+    retry = list(range(len(utt)))
+    got = {}
+    batch = LISTEN_BATCH and task == "transcribe"
+    if batch and utt:
+        try:
+            import bisect
+            from faster_whisper import BatchedInferencePipeline
+            dur = len(audio) / 16000
+            clips = [{"start": max(0.0, s - 0.15), "end": min(dur, e + 0.15)} for s, e in utt]
+            starts = [c["start"] for c in clips]
+            by = {}
+            bp = BatchedInferencePipeline(model=m)
+            segs, _ = bp.transcribe(audio, language=wlang, task=task, beam_size=5,
+                                    condition_on_previous_text=False, vad_filter=False,
+                                    clip_timestamps=clips, without_timestamps=False,
+                                    initial_prompt=_names_prompt(), batch_size=BATCH_SIZE)
+            n = 0
+            for x in segs:
+                i = max(0, bisect.bisect_right(starts, x.start + 0.05) - 1)
+                by.setdefault(i, []).append(x)
+                n += 1
+                if n % 40 == 0:
+                    say(stage="listening", pct=8 + 24 * min(1.0, i / max(1, len(utt))),
+                        note=f"{i + 1} of {len(utt)} stretches, sixteen at a time")
+            retry = []
+            for i, (s, e) in enumerate(utt):
+                sg = [x for x in by.get(i, []) if not _leak(x.text)]
+                text = " ".join(x.text.strip() for x in sg if good(x)).strip()
+                if _weak(sg, text, s, e):
+                    retry.append(i)
+                got[i] = text
+        except Exception as ex:                                  # noqa: BLE001
+            say(note=f"batched listening failed ({type(ex).__name__}) - one at a time")
+            retry, got = list(range(len(utt))), {}
+    for k, i in enumerate(retry):
+        s, e = utt[i]
+        got[i] = _one_stretch(m, audio, s, e, wlang, task, good)
+        if k % 10 == 0:
+            say(stage="listening", pct=32 + 6 * (k + 1) / max(1, len(retry)) if batch
+                else 8 + 30 * (k + 1) / max(1, len(retry)),
+                note=(f"asking again: {k + 1} of {len(retry)} unclear stretches" if batch
+                      else f"{k + 1} of {len(retry)} stretches"))
+    for i, (s, e) in enumerate(utt):
+        if got.get(i):
+            out.append([s, e, got[i]])
+    if stats is not None:
+        stats.update(stretches=len(utt), retried=len(retry) if batch else 0)
+    return out
+
+
 def speech(src, wlang, model_dir, ffmpeg, aidx=0):
     import numpy as np
     from faster_whisper import WhisperModel
@@ -299,21 +397,7 @@ def speech(src, wlang, model_dir, ffmpeg, aidx=0):
                     and getattr(x, "compression_ratio", 1) < 2.4 and len(t) > 3)
         return x.no_speech_prob <= 0.85 and x.avg_logprob >= -1.3 and getattr(x, "compression_ratio", 1) < 2.6
 
-    out = []
-    for i, (s, e) in enumerate(utt):
-        a, b = int(max(0, s - 0.15) * 16000), int((e + 0.15) * 16000)
-        segs, _ = m.transcribe(audio[a:b], language=wlang, task=task, beam_size=5,
-                               condition_on_previous_text=False, vad_filter=False,
-                               initial_prompt=_names_prompt())
-        segs = [x for x in segs if not _leak(x.text)]
-        # EACH SEGMENT ON ITS OWN. One mumbled clause used to throw away the
-        # whole stretch - up to UTT_MAX_S of dialogue - with it.
-        text = " ".join(x.text.strip() for x in segs if good(x)).strip()
-        if text:
-            out.append([s, e, text])
-        if i % 10 == 0:
-            say(stage="listening", pct=8 + 30 * (i + 1) / max(1, len(utt)),
-                note=f"{i + 1} of {len(utt)} stretches")
+    out = listen_stretches(m, audio, utt, wlang, task, good)
     # THE HOLES, AGAIN - see HOLE_MIN_S.
     dur = len(audio) / 16000
     spans = sorted((s, e) for s, e, _t in out)
