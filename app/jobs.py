@@ -1821,6 +1821,14 @@ def _capacity_now(pool: str) -> int:
             c = (c + 1) // 2
     except Exception:                                            # noqa: BLE001
         pass
+    # THE SELF-TUNER'S HEADROOM BOOST (selftune.py): extra slots while the lane
+    # is full, work waits and the box has room. Never on a lane set to 0.
+    if c > 0:
+        try:
+            from . import selftune
+            c += selftune.boost_for(pool)
+        except Exception:                                        # noqa: BLE001
+            pass
     return c
 
 

@@ -152,7 +152,7 @@ def _busy_now(pool: str, knob_key: str, expect: int, need: int) -> bool:
     try:
         if jobs.PAUSED_REASON or pool in workers.paused() or jobs._SUSPENDED or jobs._FROZEN:
             return False
-        if knob_key != "vmaf_searches" and jobs._capacity_now(pool) != expect:
+        if knob_key != "vmaf_searches" and jobs._capacity_now(pool) - boost_for(pool) != expect:
             return False                           # low-priority mode halved the lane
         if knob_key == "vmaf_searches" and jobs._capacity_now(pool) != jobs._capacity(pool):
             return False
@@ -577,7 +577,206 @@ async def watch() -> None:
             await asyncio.to_thread(_tick)
         except Exception:                                        # noqa: BLE001
             pass
+        try:
+            await asyncio.to_thread(_boost_tick)
+        except Exception:                                        # noqa: BLE001
+            pass
         await asyncio.sleep(TICK_S)
+
+
+# ------------------------------------------------------- headroom boost ----
+# ERIK, 2026-12-07: "can the self tuner also increase worker count if there is
+# room to run more depend on the current queue type". The trials above take
+# weeks to settle a dial for good; this is the quick, temporary kind. While a
+# lane is FULL with ready work waiting and the box has room, the lane gets an
+# extra slot (up to BOOST_MAX); the moment the box gets busy, the queue for it
+# drains, or the extra slot sits empty (its files are on disks already in use),
+# the slot goes away again. Nothing is saved: the dial keeps your value, and
+# after a restart every lane is back to it.
+#
+# ONLY THE LANES WHERE MORE IS SAFE. The GPU lanes are left alone: the
+# Subtitle maker, the second opinion and the Qwen judge take the heavy lane
+# one at a time (a second would load the models twice), a second Whisper
+# halves each, and the encode count is what the trials measure (NVENC
+# saturates near four). What remains is CPU and disk work, which the box
+# reading below can see.
+BOOST_POOLS = {                     # pool -> (dial, what it runs out of)
+    "decode": ("decode_workers", "CPU"),
+    "subtiming": ("subtiming_workers", "CPU"),
+    "subocr": ("subocr_workers", "CPU"),
+    "subread": ("subread_workers", "disk"),
+    "subs": ("subs_workers", "disk"),
+    "audio": ("audio_workers", "disk"),
+    "passthrough": ("passthrough_workers", "disk"),
+}
+BOOST_MAX = 2                       # extra slots a lane may get
+BOOST_READY_MINS = 3                # lane full with work waiting this long before each step up
+BOOST_IDLE_MINS = 5                 # an extra slot unused this long is taken back
+BOOST_COOL_S = 1800                 # after a slot sat empty with work waiting (disk-bound): wait
+BOOST_CPU_ROOM = 60.0               # box CPU below this to add a slot
+BOOST_CPU_BACK = 80.0               # at or above this a slot is taken back each minute
+BOOST_RAM_ROOM = 80.0               # box RAM used below this to add one
+BOOST_RAM_BACK = 88.0
+BOOST: dict = {}                    # pool -> live state (not saved)
+BOOST_LOG: list = []                # newest last, in memory
+
+
+def boost_for(pool: str) -> int:
+    b = BOOST.get(pool)
+    return int(b["n"]) if b else 0
+
+
+def _box() -> dict:
+    try:
+        from . import system
+        L = system._LATEST or {}
+        return {"cpu": float(L.get("cpu_pct") or 0.0), "ram": float(L.get("ram_pct") or 0.0),
+                "ok": bool(L)}
+    except Exception:                                            # noqa: BLE001
+        return {"cpu": 0.0, "ram": 0.0, "ok": False}
+
+
+def _boost_set(pool: str, n: int, why: str, now: float) -> None:
+    b = BOOST[pool]
+    old = int(b["n"])
+    b.update(n=max(0, n), why=why, at=now, ready=0, idle=0, stuck=0,
+             state=("boosted" if n > old else "took one back - " + why))
+    if b["n"] and not old:
+        b["since"] = now
+    BOOST_LOG.append({"at": now, "pool": pool, "label": _boost_label(pool),
+                      "frm": old, "to": b["n"], "why": why})
+    del BOOST_LOG[:-30]
+    try:
+        from . import joblog
+        joblog.log(f"self-tuner boost: {_boost_label(pool)} {'+' if n > old else '-'}1 "
+                   f"(extra now {b['n']}) - {why}", "info")
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def _boost_label(pool: str) -> str:
+    try:
+        from . import workers
+        return workers.LABELS.get(BOOST_POOLS[pool][0], pool)
+    except Exception:                                            # noqa: BLE001
+        return pool
+
+
+def _boost_tick() -> None:
+    from . import jobs, workers, gate
+    now = time.time()
+    hold = ""
+    try:
+        from . import autoprio
+        frz = int((autoprio.FREEZE or {}).get("level") or 0)
+    except Exception:                                            # noqa: BLE001
+        frz = 0
+    if not enabled():
+        hold = "the self-tuner is off"
+    elif jobs.PAUSED_REASON:
+        hold = "work is held"
+    elif gate.low_tier():
+        hold = "low priority mode is on"
+    elif frz:
+        hold = "the real-time freeze is on"
+    elif jobs._SUSPENDED or jobs._FROZEN:
+        hold = "jobs are paused for load"
+    box = _box()
+    if not hold and not box["ok"]:
+        hold = "no reading of the box yet"
+    s = _state()
+    trial_pool = KNOBS[s["knob"] % len(KNOBS)]["pool"] if s.get("phase") == "trial" else None
+    over = box["cpu"] >= BOOST_CPU_BACK or box["ram"] >= BOOST_RAM_BACK
+    room = box["cpu"] < BOOST_CPU_ROOM and box["ram"] < BOOST_RAM_ROOM
+    waiting: dict = {}
+    if not hold:
+        try:
+            with cursor() as cur:
+                for r in cur.execute(
+                        "SELECT COALESCE(pool, kind) p, COUNT(*) n FROM jobs WHERE state='queued' "
+                        "AND COALESCE(not_before,0) <= ? GROUP BY COALESCE(pool, kind)", (now,)):
+                    waiting[r["p"]] = int(r["n"] or 0)
+        except Exception:                                        # noqa: BLE001
+            hold = "the queue could not be read"
+    running: dict = {}
+    for w in list(jobs.RUNNING.values()):
+        running[w.pool] = running.get(w.pool, 0) + 1
+    paused = workers.paused()
+    for pool, (key, res) in BOOST_POOLS.items():
+        b = BOOST.setdefault(pool, {"n": 0, "ready": 0, "idle": 0, "stuck": 0, "cool": 0.0,
+                                    "why": "", "at": 0.0, "since": 0.0})
+        why_off = hold or ("the tuner is measuring this lane" if pool == trial_pool else "") \
+            or ("paused" if pool in paused else "")
+        if why_off:
+            if b["n"]:
+                _boost_set(pool, 0, why_off, now)
+            b["ready"] = b["idle"] = b["stuck"] = 0
+            b["state"] = why_off
+            continue
+        base = jobs._capacity(pool)
+        cap = int(workers.LIMITS[key][1])
+        run, q = running.get(pool, 0), waiting.get(pool, 0)
+        slots = base + b["n"]
+        if b["n"]:
+            if over:
+                _boost_set(pool, b["n"] - 1, f"the box got busy (CPU {box['cpu']:.0f} %, "
+                                             f"RAM {box['ram']:.0f} %)", now)
+                continue
+            if run < slots and not q:
+                b["idle"] += 1
+                if b["idle"] >= BOOST_IDLE_MINS:
+                    _boost_set(pool, b["n"] - 1, "its queue ran dry", now)
+                    continue
+            elif run < slots:
+                b["stuck"] += 1
+                if b["stuck"] >= BOOST_IDLE_MINS:
+                    b["cool"] = now + BOOST_COOL_S
+                    _boost_set(pool, b["n"] - 1, f"the extra slot stayed empty with {q} waiting - "
+                                                 "their disks are already in use", now)
+                    continue
+            else:
+                b["idle"] = b["stuck"] = 0
+        full = base > 0 and run >= slots and q > 0
+        can = b["n"] < BOOST_MAX and slots < cap
+        if full and can and room and now >= b["cool"]:
+            b["ready"] += 1
+            b["state"] = f"lane full with {q} waiting - {b['ready']} of {BOOST_READY_MINS} min"
+            if b["ready"] >= BOOST_READY_MINS:
+                _boost_set(pool, b["n"] + 1, f"lane full with {q} waiting and the box has room "
+                                             f"(CPU {box['cpu']:.0f} %, RAM {box['ram']:.0f} %)", now)
+                b["state"] = "boosted"
+        else:
+            b["ready"] = 0
+            if base <= 0:
+                b["state"] = "set to 0"
+            elif not full:
+                b["state"] = "boosted" if b["n"] else ("nothing waiting" if not q else "lane not full")
+            elif not can:
+                b["state"] = "at its limit"
+            elif now < b["cool"]:
+                b["state"] = "resting after an empty slot, until " + time.strftime(
+                    "%H:%M", time.localtime(b["cool"]))
+            else:
+                b["state"] = (f"no room on the box (CPU {box['cpu']:.0f} %, RAM {box['ram']:.0f} %)")
+
+
+def boost_status() -> dict:
+    from . import jobs
+    out = []
+    for pool, (key, res) in BOOST_POOLS.items():
+        b = BOOST.get(pool) or {}
+        try:
+            base = jobs._capacity(pool)
+        except Exception:                                        # noqa: BLE001
+            base = None
+        out.append({"pool": pool, "label": _boost_label(pool), "uses": res, "base": base,
+                    "extra": int(b.get("n") or 0), "since": b.get("since") or None,
+                    "why": b.get("why") or "", "state": b.get("state") or ""})
+    box = _box()
+    return {"lanes": out, "log": list(reversed(BOOST_LOG))[:12], "max": BOOST_MAX,
+            "cpu": round(box["cpu"]), "ram": round(box["ram"]),
+            "room": {"cpu": BOOST_CPU_ROOM, "ram": BOOST_RAM_ROOM},
+            "back": {"cpu": BOOST_CPU_BACK, "ram": BOOST_RAM_BACK}}
 
 
 # ---------------------------------------------------------- the buttons ----
@@ -685,5 +884,9 @@ def status() -> dict:
             eps.append({"value": e["value"], "round": e["round"], "kept": e["kept"],
                         "busy": e["busy"], "mins": e["mins"], "jobs": e["jobs"], "failed": e["failed"],
                         "rate": round(e["work"] / 60.0 / max(1, e["busy"]), 2)})
+    try:
+        bst = boost_status()
+    except Exception:                                            # noqa: BLE001
+        bst = None
     return {"on": on, "phase": s["phase"], "line": line, "knobs": knobs, "epochs": eps,
-            "history": list(reversed(s["history"]))[:20]}
+            "history": list(reversed(s["history"]))[:20], "boost": bst}

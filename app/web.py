@@ -54676,11 +54676,16 @@ function workersCompact(w){
     const used = v.pool ? (_poolUse[v.pool]||0) : null;
     // held under its dial by the priority tier: show what it is worth now
     const low = v.now!=null && v.now < v.value && !v.paused;
+    // lifted above it by the self-tuner's headroom boost (selftune.py)
+    const up = v.now!=null && v.now > v.value && !v.paused;
     return `<div class="wcell${v.paused?' off':''}${used?' lanebusy':''}" data-wpop="${esc(k)}"
          style="--c:${col};--bd:-${Date.now()%1600}ms" onclick="location.href='/settings#counts'">
          <div class="wcname" style="color:${col}">${esc(v.label||k)}</div>
-         <div class="wcval"><b style="color:${v.value?'var(--fg,#c9d1d9)':'var(--dim)'}">${low?v.now:v.value}</b>`
-      + (v.paused
+         <div class="wcval"><b style="color:${up?'#6fdc8c':(v.value?'var(--fg,#c9d1d9)':'var(--dim)')}">${(low||up)?v.now:v.value}</b>`
+      + (up && !v.paused
+          ? `<span class="wcsub" style="color:#6fdc8c" title="The dial is set to ${v.value}; the self-tuner added ${v.now-v.value} while the lane is full and the box has room. It goes back by itself.">+${v.now-v.value} boost${used!=null?` \u00b7 ${used} running`:''}</span>`
+          : '')
+      + (up ? '' : v.paused
           ? `<span class="wcsub" style="color:var(--warn)">\u23f8 paused</span>`
           : low ? `<span class="wcsub" style="color:#ffb84d" title="The dial is set to ${v.value}; the priority tier (${esc(w._tier||'')}) holds it to ${v.now}.">of ${v.value} \u00b7 priority</span>`
           : `<span class="wcsub">${used!=null ? `${used} running now` : 'at once'}</span>`)
@@ -54779,6 +54784,26 @@ function paintWorkers(){
 }
 // ---- the self-tuner (selftune.py) ----
 let _stHtml='', _stBusy=false;
+// THE HEADROOM BOOST: extra slots for a full lane while the box has room.
+function stBoost(B, when){
+  if(!B || !B.lanes) return '';
+  const rows = B.lanes.map(l=>{
+    const on = l.extra>0;
+    return `<tr><td style="padding-right:12px">${esc(l.label)} <span class="dim">(${esc(l.uses)})</span></td>
+      <td style="text-align:right;padding-right:12px"><b style="color:${on?'#6fdc8c':'inherit'}">${l.base??'?'}${on?' + '+l.extra:''}</b></td>
+      <td class="${on?'':'dim'}" style="${on?'color:#6fdc8c':''}">${on?esc(l.why):esc(l.state||'-')}</td></tr>`;
+  }).join('');
+  const log = (B.log||[]).slice(0,6).map(h=>`<div style="margin-top:2px"><span class="dim">${when(h.at)}</span>
+      ${esc(h.label)}: +${h.frm} → <b>+${h.to}</b> <span class="dim">- ${esc(h.why)}</span></div>`).join('');
+  return `<div style="margin-top:9px;padding-top:7px;border-top:1px dashed var(--line,#333)">
+    <b>Headroom boost</b> <span class="dim" style="font-size:11px">- while a lane is full, work for it is waiting and the box has room
+      (CPU under ${B.room.cpu} %, RAM under ${B.room.ram} %), it gets up to ${B.max} extra slots, one at a time; they go back when
+      CPU reaches ${B.back.cpu} % or RAM ${B.back.ram} %, the queue runs dry, or a slot stays empty. Never saved - your
+      dials stay as set. GPU lanes (encodes, Whisper, Subtitle maker, Qwen) are left alone. Box now: CPU ${B.cpu} %, RAM ${B.ram} %.</span>
+    <table style="font-size:11.5px;margin-top:5px;width:auto">${rows}</table>
+    ${log?`<div style="margin-top:5px;font-size:11.5px">${log}</div>`:''}
+  </div>`;
+}
 async function stLoad(){
   if(_stBusy) return; _stBusy=true;
   try{ const d=await (await fetch('/api/selftune')).json(); _stHtml=stPaint(d); }
@@ -54808,6 +54833,7 @@ function stPaint(d){
     <div style="margin-top:5px">${esc(d.line||'')}</div>
     <div style="margin-top:5px;font-size:11.5px">${knobs}</div>
     ${eps}
+    ${stBoost(d.boost, when)}
     ${hist?`<div style="margin-top:7px;font-size:11.5px"><b>Log</b>${hist}</div>`:''}
   </div>`;
 }
