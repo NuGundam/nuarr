@@ -566,11 +566,18 @@ def _fmt_of(codec: str) -> str:
 
 
 def _track_class(title: str, forced: bool) -> str:
-    """The four kinds an embedded track can be, from its title and flags."""
+    """The five kinds an embedded track can be, from its title and flags."""
     if _is_marker(title):
         return "marker"
     try:
         from . import rules as _r
+        # COMMENTARY IS NOT DIALOGUE (2026-12-08). Classed "full", a commentary
+        # track counted as the file's English dialogue and was weighed against
+        # the real track as its duplicate - and, being longer, it won (Iron Man
+        # 2). A class of its own is never anybody's twin, never "carries a full
+        # track", and is dropped by the commentary rule.
+        if _r.is_commentary_title(title or ""):
+            return "commentary"
         if _r.SDH_TITLE_RE.search(title or ""):
             return "sdh"
         if forced or _r.is_signs_title(title or ""):

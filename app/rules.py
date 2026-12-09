@@ -119,7 +119,17 @@ CONFIG: dict[str, Any] = {
     "englishLangs": ["eng", "en"],
     # legacy/global list, still used as the anime fallback
     "keepAudioLangs": ["und", "jpn", "ja", "zho", "chi", "zh", "kor", "ko", "eng", "en"],
-    "commentaryPattern": re.compile(r"comment|commentary", re.I),
+    # IN EVERY LANGUAGE A TRACK IS TITLED IN, not just English. Iron Man 2
+    # (2026-12-08) carried a commentary SRT tagged eng and titled in Russian,
+    # "Комментарии Джона Фавро": missed here, it was weighed as a dialogue
+    # track, out-counted the real one (2,144 lines to 1,537) and the real one
+    # was dropped as the duplicate. comment = commentary / commentaire /
+    # commento; Kommentar (de, sv, no, da), komentar(z) (pl, cs, uk-latin),
+    # comentar(io) (es, pt), коммент/комент (ru, uk, bg), ja, zh, ko.
+    "commentaryPattern": re.compile(
+        r"comment|kommentar|komentar|comentar|\u043a\u043e\u043c\u043c\u0435\u043d\u0442|"
+        r"\u043a\u043e\u043c\u0435\u043d\u0442|\u30b3\u30e1\u30f3\u30bf\u30ea\u30fc|"
+        r"\u8bc4\u8bba|\u8a55\u8ad6|\ucf54\uba58\ud130\ub9ac", re.I),
     # Keep only the BEST audio track per language. Best = most channels, then
     # already-compatible (copied, no re-encode), then bitrate.
     "dedupeAudioPerLang": True,
@@ -401,6 +411,11 @@ def is_full_title(title: str) -> bool:
     """
     t = re.sub(r"[\[({][^\[({]*[\])}]\s*$", "", (title or "").strip()).strip()
     return bool(FULL_TITLE_RE.match(t))
+
+
+def is_commentary_title(title: str) -> bool:
+    """A commentary track, by its title, in any language - see commentaryPattern."""
+    return bool(CONFIG["commentaryPattern"].search(title or ""))
 
 
 def is_signs_title(title: str) -> bool:
