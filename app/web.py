@@ -12819,6 +12819,8 @@ async def api_audit_file(file_id: int):
     out["heal"] = dict(h[0]) if h else {}
     out["replaceable"] = any(audit.replaceable(f.get("rule") or "")
                              for f in out["findings"])
+    out["accept"] = {"rules": list(dict.fromkeys(f.get("rule") for f in out["findings"] if f.get("rule"))),
+                     "scopes": audit.accept_scopes(out["file"].get("path") or "")}
     if out["replaceable"]:
         try:
             p = await refetch.plan(
@@ -12836,6 +12838,19 @@ async def api_audit_replace(file_id: int):
     """Blocklist this file's release and ask for another. Destructive."""
     from . import audit
     return await audit.replace_one(int(file_id), "asked for from the rule check")
+
+
+@app.get("/api/audit/accepted")
+def api_audit_accepted():
+    """Every (rule, folder) kept as it is - for the list under the rule check."""
+    from . import audit
+    m = {}
+    try:
+        from .db import kv_get
+        m = json.loads(kv_get(audit.KV_ACCEPTED) or "{}")
+    except Exception:                                    # noqa: BLE001
+        pass
+    return {"items": [{"rule": r, "folder": f} for r, fs in m.items() for f in fs]}
 
 
 @app.post("/api/audit/accept")
@@ -19339,6 +19354,7 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
         <span style="float:right;font-weight:400">
           <button onclick="auRun()">Run now</button></span></h2>
     <div id="au" class="fullpane"><div class="dim" style="padding:14px">loading…</div></div>
+    <div id="auAccepted"></div>
     <!-- THE FAULT ffprobe CANNOT SEE. Everything above this reads a file's
          header and compares it to the rules; a truncated file has a perfect
          header. This decodes a window at each end, which is the only test
@@ -25531,12 +25547,55 @@ async function auDetail(id){
         <span class="sdk">replace</span>
         <span class="sdv">not offered for this rule — a different release would
           have the same fault, so it would destroy a file for nothing</span></div>`}
+      ${auAcceptRows(d)}
       <div class="dim" style="margin-top:9px;font-size:11px">
         <div class="mono" style="opacity:.65;word-break:break-all">${esc(f.path||'')}</div>
       </div>
       <div class="dim" id="auact${f.id}" style="margin-top:6px"></div>
     </div>`;
   loadAudit();
+}
+
+// KEEP AS IS (2026-12-08). A finding can be true and the answer still "keep
+// it": an upscale whose every alternative is worse. Accepting stores
+// (rule, file or folder) and the check stops flagging it there.
+function auAcceptRows(d){
+  const A=d.accept||{}, sc=A.scopes||[], fid=(d.file||{}).id;
+  if(!(A.rules||[]).length || !sc.length) return '';
+  return (A.rules||[]).map(rule=>`<div class="sdrow">
+      <span class="sdk">keep as is</span>
+      <span class="sdv">Stop flagging <b>${esc(rule)}</b> here - the finding is right, but this
+        is the copy you want. Nothing is changed or deleted; Undo is in the list under the panel.</span>
+      <span class="sdt" style="white-space:nowrap">${sc.map(s=>`<button title="${esc(s.folder)}"
+        onclick="auAccept(${fid},'${esc(rule)}',this)" data-folder="${esc(s.folder)}">Keep ${esc(s.label)}</button>`).join(' ')}</span>
+    </div>`).join('');
+}
+async function auAccept(fid, rule, btn){
+  const folder=btn.getAttribute('data-folder');
+  btn.disabled=true;
+  try{
+    await fetch('/api/audit/accept?rule='+encodeURIComponent(rule)+'&folder='+encodeURIComponent(folder)+'&on=1',{method:'POST'});
+    const box=document.getElementById('auact'+fid);
+    if(box) box.innerHTML='<span style="color:var(--ok)">kept as is - '+esc(rule)+' is no longer flagged for '+esc(folder)+'</span>';
+  }catch(e){ btn.disabled=false; return; }
+  setTimeout(()=>{ _auOpen=null; _auDetailHtml=''; loadAudit(); }, 1500);
+}
+async function auAcceptedLoad(){
+  const el=document.getElementById('auAccepted'); if(!el) return;
+  let d; try{ d=await (await fetch('/api/audit/accepted')).json(); }catch(e){ return; }
+  const it=d.items||[];
+  setHTML(el, it.length ? `<div style="margin:10px 14px 4px;font-size:12px">
+      <div class="sdh">Kept as they are <span class="dim">(${it.length}) - the check does not flag these</span></div>
+      ${it.map(x=>`<div class="sdrow"><span class="sdk">${esc(x.rule)}</span>
+        <span class="sdv mono" style="word-break:break-all">${esc(x.folder)}</span>
+        <span class="sdt"><button data-r="${esc(x.rule)}" data-f="${esc(x.folder)}"
+          onclick="auUnaccept(this)">Undo</button></span></div>`).join('')}</div>` : '');
+}
+async function auUnaccept(btn){
+  btn.disabled=true;
+  try{ await fetch('/api/audit/accept?rule='+encodeURIComponent(btn.getAttribute('data-r'))
+       +'&folder='+encodeURIComponent(btn.getAttribute('data-f'))+'&on=0',{method:'POST'}); }catch(e){}
+  auAcceptedLoad();
 }
 
 async function auReplace(id){
@@ -25568,6 +25627,7 @@ async function auReplace(id){
 async function loadAudit(){
   await rmPolicy();
   loadIntegrity();
+  auAcceptedLoad();
   const el=document.getElementById('au'), cnt=document.getElementById('auCount');
   if(!el) return;
   const seq=++_auSeq;

@@ -369,8 +369,26 @@ def accepted_map() -> dict:
 
 def is_accepted(rule: str, path: str) -> bool:
     p = os.path.normcase(path or "")
-    return bool(p) and any(p.startswith(os.path.normcase(f).rstrip("\\/") + os.sep)
-                           for f in accepted_map().get(rule, []))
+    if not p:
+        return False
+    for f in accepted_map().get(rule, []):
+        f = os.path.normcase(f).rstrip("\\/")
+        if p == f or p.startswith(f + os.sep):         # one file, or a folder
+            return True
+    return False
+
+
+def accept_scopes(path: str) -> list[dict]:
+    """What a finding can be kept for: this file, or the whole show / movie."""
+    out = [{"label": "this file", "folder": path}]
+    d = os.path.dirname(path or "")
+    if re.match(r"(?i)^(season|series|specials?|s)\s*\d*$", os.path.basename(d) or "") or \
+            os.path.basename(d).lower() == "specials":
+        d = os.path.dirname(d)
+    if d and len(d) > 3:
+        out.append({"label": "the whole " + ("show" if d != os.path.dirname(path) else "movie"),
+                    "folder": d, "name": os.path.basename(d)})
+    return out
 
 
 def accept(rule: str, folder: str, on: bool = True) -> dict:
@@ -380,8 +398,23 @@ def accept(rule: str, folder: str, on: bool = True) -> dict:
     if on:
         lst.append(folder)
     m[rule] = lst
+    if not lst:
+        m.pop(rule, None)
     kv_set(KV_ACCEPTED, json.dumps(m))
     _ACC["at"] = 0.0
+    if on:
+        # OFF THE LIST AT ONCE, not at the next run: the findings and any heal
+        # verdict for this rule on these files are what the panel shows.
+        f = folder.rstrip("\\/")
+        with cursor() as cur:
+            ids = [int(r["id"]) for r in cur.execute(
+                "SELECT id FROM files WHERE path = ? OR path LIKE ? ESCAPE '!'",
+                (f, f.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "\\%"))]
+            for i in range(0, len(ids), 900):
+                ch = ids[i:i + 900]
+                q = ",".join("?" * len(ch))
+                cur.execute(f"DELETE FROM audit_findings WHERE rule=? AND file_id IN ({q})", (rule, *ch))
+                cur.execute(f"DELETE FROM audit_heals WHERE rule=? AND file_id IN ({q})", (rule, *ch))
     return m
 
 
