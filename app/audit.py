@@ -344,6 +344,47 @@ def _interpolated(v: dict, library: str, path: str) -> tuple[str, str] | None:
             "the film at the frame rate it was shot at (24 fps)")
 
 
+# ------------------------------------------------- accepted as they are ----
+# ERIK, 2026-12-08: "keep them and mark accepted". The Familiar of Zero and
+# Midori Days are upscales (720p Blu-ray and 480p DVD sold as 1080p), but every
+# other release is worse - lower bitrate, or no English dub - so the finding
+# is true and the answer is "keep". An accepted (rule, folder) pair is not
+# flagged again for any file under that folder. kv audit.accepted:
+# {"rule": ["P:\\folder", ...]}.
+KV_ACCEPTED = "audit.accepted"
+_ACC: dict = {"at": 0.0, "map": {}}
+
+
+def accepted_map() -> dict:
+    import time as _t
+    if _t.time() - _ACC["at"] > 60:
+        try:
+            from .db import kv_get
+            _ACC["map"] = json.loads(kv_get(KV_ACCEPTED) or "{}")
+        except Exception:                                        # noqa: BLE001
+            _ACC["map"] = {}
+        _ACC["at"] = _t.time()
+    return _ACC["map"]
+
+
+def is_accepted(rule: str, path: str) -> bool:
+    p = os.path.normcase(path or "")
+    return bool(p) and any(p.startswith(os.path.normcase(f).rstrip("\\/") + os.sep)
+                           for f in accepted_map().get(rule, []))
+
+
+def accept(rule: str, folder: str, on: bool = True) -> dict:
+    from .db import kv_get, kv_set
+    m = json.loads(kv_get(KV_ACCEPTED) or "{}")
+    lst = [f for f in m.get(rule, []) if os.path.normcase(f) != os.path.normcase(folder)]
+    if on:
+        lst.append(folder)
+    m[rule] = lst
+    kv_set(KV_ACCEPTED, json.dumps(m))
+    _ACC["at"] = 0.0
+    return m
+
+
 def check(pr: dict, anime: bool, library: str = "",
           path: str = "") -> list[tuple[str, str, str]]:
     """Invariants the rules promise, checked against the real streams.
@@ -358,6 +399,8 @@ def check(pr: dict, anime: bool, library: str = "",
     bad: list[tuple[str, str, str]] = []
 
     def flag(rule: str, found: str, want: str) -> None:
+        if is_accepted(rule, path):
+            return
         bad.append((rule, found, want))
 
     C = rules.CONFIG

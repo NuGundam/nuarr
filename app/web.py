@@ -12838,6 +12838,15 @@ async def api_audit_replace(file_id: int):
     return await audit.replace_one(int(file_id), "asked for from the rule check")
 
 
+@app.post("/api/audit/accept")
+def api_audit_accept(rule: str, folder: str, on: int = 1):
+    """Keep a finding's files as they are: (rule, folder) is not flagged again."""
+    from . import audit
+    m = audit.accept(rule, folder, bool(on))
+    joblog.log(f"rule check: {rule} {'accepted' if on else 'no longer accepted'} for {folder}", "info")
+    return {"ok": True, "accepted": m}
+
+
 @app.post("/api/audit/heal/clear")
 def api_audit_heal_clear(file_id: int):
     """Drop a terminal heal verdict, so the next run may try the file again."""
