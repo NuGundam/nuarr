@@ -274,6 +274,76 @@ def _lang_key(code: str) -> str:
     return langkey.key(code)
 
 
+# ------------------------------------------------- a picture that lies ------
+# ERIK, 2026-12-08, Iron Man 2: "this movie has a lot banding too". Radarr had
+# swapped a good Blu-ray 1080p for "2160P AIUP WEB-DL 60FPS" - a 1080p web copy
+# blown up to 3840x2160 by an AI upscaler and frame-interpolated from 24 to
+# 60 fps. The file's own title tag still said "1080p.WEB-DL"; the picture was
+# posterised into flat patches in every dark scene. Radarr's Upscale format
+# missed "AIUP" (fixed there too). These two checks find what got in anyway.
+#
+# UPSCALED: the release's own name (the container title tag, or the file name)
+# names a resolution well below the picture's. The 1.4 margin keeps 1080 vs
+# 1440 and cropped scopes out. A file whose quality label already says DVD or
+# SDTV is honest about what it is and is left alone (Radarr's "Upscale DVD
+# Exempt" makes the same call).
+#
+# INTERPOLATED: a FILM at 50 fps or more from a web source. Films are shot at
+# 24; the few true high-frame-rate ones (Gemini Man, Billy Lynn) come on UHD
+# Blu-ray, and a disc is never interpolated - so a Blu-ray source is trusted.
+_RES_NAMED = re.compile(r"(?<![0-9])(480|540|576|720|1080|1440)[pi](?![0-9a-z])", re.I)
+_AI_UP = re.compile(r"(?<![a-z])(AIUP|AIUS|AI[ ._-]?Upscal\w*|AI[ ._-]?Enhanced|Topaz)(?![a-z])", re.I)
+_HONEST_LOW = re.compile(r"\[(DVD|SDTV)[^\]]*\]|(?<![a-z])(DVD(Rip|5|9)?|SDTV)(?![a-z])", re.I)
+
+
+def _named_res(fmt: dict, path: str) -> tuple[int, str]:
+    # THE RELEASE'S OWN NAME ONLY. The file name carries the arr's quality
+    # label ([HDTV-720p]), and a label below the picture is harmless - Velvet
+    # broadcast 1080 named 720p by Sonarr was flagged until this said so.
+    title = str(((fmt or {}).get("tags") or {}).get("title") or "")
+    for src in (title,):
+        m = _RES_NAMED.search(src)
+        if m:
+            return int(m.group(1)), src
+    return 0, ""
+
+
+def _upscaled(v: dict, fmt: dict, path: str) -> tuple[str, str] | None:
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    if h and w >= 3 * h:
+        w //= 2                       # full side-by-side 3D: two pictures abreast
+    tall = max(h, round(w * 9 / 16))
+    base = os.path.basename(path or "")
+    title = str(((fmt or {}).get("tags") or {}).get("title") or "")
+    if not tall or _HONEST_LOW.search(base):
+        return None
+    ai = _AI_UP.search(title) or _AI_UP.search(base)
+    if ai and tall >= 1000:
+        return (f"{w}x{h}, released as an AI upscale ({ai.group(0)})",
+                "the picture at the resolution it was made in")
+    n, src = _named_res(fmt, path)
+    if n and n * 1.4 < tall:
+        return (f"{w}x{h}, but the release says {n}p ({src[:50]})",
+                f"a real {('2160p' if tall >= 2000 else '1080p')} release, or the {n}p one labelled as {n}p")
+    return None
+
+
+def _interpolated(v: dict, library: str, path: str) -> tuple[str, str] | None:
+    if not (library or "").lower().startswith("movie"):
+        return None
+    fr = str(v.get("avg_frame_rate") or v.get("r_frame_rate") or "0/1")
+    try:
+        a, b = fr.split("/")
+        fps = float(a) / float(b or 1)
+    except Exception:                                            # noqa: BLE001
+        return None
+    base = os.path.basename(path or "")
+    if fps < 47 or re.search(r"\[(Bluray|Remux)[^\]]*\]|BluRay|Remux", base, re.I):
+        return None
+    return (f"a film at {fps:.0f} fps from a web source - most likely frame-interpolated",
+            "the film at the frame rate it was shot at (24 fps)")
+
+
 def check(pr: dict, anime: bool, library: str = "",
           path: str = "") -> list[tuple[str, str, str]]:
     """Invariants the rules promise, checked against the real streams.
@@ -354,6 +424,15 @@ def check(pr: dict, anime: bool, library: str = "",
         if dv_header_ok and "dv_profile" in sd and int(sd["dv_profile"]) in dv_profiles:
             flag("video/DV", f"Dolby Vision profile {sd['dv_profile']}",
                  "plain HDR10, DV layer removed")
+    try:
+        _up = _upscaled(v, fmt, path)
+        if _up:
+            flag("video/upscaled", *_up)
+        _ip = _interpolated(v, library, path)
+        if _ip:
+            flag("video/interpolated", *_ip)
+    except Exception:                                            # noqa: BLE001
+        pass
     if "10" in (v.get("profile") or "") and "10" not in (v.get("pix_fmt") or ""):
         flag("video/10-bit", f"{v.get('profile')} at {v.get('pix_fmt')}",
              "10-bit pixels kept 10-bit")

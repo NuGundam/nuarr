@@ -148,6 +148,16 @@ _kind("audio/missing", False, True, True,
       "there is no audio stream at all - there is nothing to re-encode")
 _kind("video/missing", False, True, True,
       "there is no video stream at all - there is nothing to re-encode")
+# A PICTURE THAT LIES ABOUT ITSELF (audit._upscaled / _interpolated). No
+# re-encode puts back detail an upscaler invented or frames an interpolator
+# made up - only another release can. Never unattended: a mislabelled but
+# watchable file is still a file, and the answer may be "keep it".
+_kind("video/upscaled", False, True, False,
+      "the picture was blown up from a lower resolution - banding and smeared "
+      "detail are in the pixels, and only a real release of that resolution fixes it")
+_kind("video/interpolated", False, True, False,
+      "a film made smooth by frame interpolation - invented frames cannot be "
+      "taken back out, only a release at the frame rate it was shot at")
 _kind("audio/language", False, True, True,
       "the audio is in no language this library keeps, and no re-encode "
       "changes what language somebody is speaking")
