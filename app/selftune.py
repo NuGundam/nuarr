@@ -615,8 +615,8 @@ BOOST_IDLE_MINS = 5                 # an extra slot unused this long is taken ba
 BOOST_COOL_S = 1800                 # after a slot sat empty with work waiting (disk-bound): wait
 BOOST_CPU_ROOM = 60.0               # box CPU below this to add a slot
 BOOST_CPU_BACK = 80.0               # at or above this a slot is taken back each minute
-BOOST_RAM_ROOM = 80.0               # box RAM used below this to add one
-BOOST_RAM_BACK = 88.0
+BOOST_RAM_ROOM = 74.0               # box RAM used below this to add one
+BOOST_RAM_BACK = 80.0
 BOOST: dict = {}                    # pool -> live state (not saved)
 BOOST_LOG: list = []                # newest last, in memory
 

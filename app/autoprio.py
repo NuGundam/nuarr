@@ -17,9 +17,9 @@ WHAT IS MEASURED (only what is not nuarr's own):
 
 WHAT IT PICKS - the strictest tier any one of them asks for:
             other cpu   other gpu   ram free
-  half        >= 35 %     >= 25 %    < 10 %
-  two         >= 55 %     >= 50 %    <  6 %
-  one         >= 75 %     >= 75 %    <  3 %
+  half        >= 35 %     >= 25 %    < 20 %
+  two         >= 55 %     >= 50 %    < 16 %
+  one         >= 75 %     >= 75 %    < 13 %
 
   The processor marks were 20/40/60 until 2026-12-03. Sonarr's own bursts
   (RSS sync, refresh) reach about 28 % of this 20-thread box, and with a Plex
@@ -56,7 +56,11 @@ RELAX_S = 180.0
 RELAX_BAND = 0.8
 ORDER = ["", "half", "two", "one"]                # loosest to strictest
 #            cpu other, gpu other, ram free below
-MARKS = {"half": (35.0, 25.0, 10.0), "two": (55.0, 50.0, 6.0), "one": (75.0, 75.0, 3.0)}
+# RAM, 2026-12-10: Erik sees the box bog down at or near 55 of 64 GB used
+# (about 14 % free), and the old marks (10 / 6 / 3 % free) only began there.
+# Now Half under 20 % free (51 GB used), Two under 16 % (53.5 GB), One under
+# 13 % (55.4 GB) - the strictest tier is in force by the point it bogs.
+MARKS = {"half": (35.0, 25.0, 20.0), "two": (55.0, 50.0, 16.0), "one": (75.0, 75.0, 13.0)}
 NAMES = {"": "Normal", "half": "Half", "two": "Two", "one": "One"}
 _SKIP_GPU = ("ollama", "llama-server")
 
