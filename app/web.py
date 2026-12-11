@@ -52485,7 +52485,7 @@ async function loadArrsTab(refresh){
     ['download_watch', job('download_watch','Downloader watch: are the download clients up and moving',
         'Every minute each download client the arrs use is asked whether it answers and whether it is '
         +'actually fetching. One that does not answer for '+String((dw.marks||{}).down||3)+' minutes is started '
-        +'(SABnzbd on this machine) or its container restarted (a client on another machine). SABnzbd with work '
+        +'(SABnzbd on this machine) or its container restarted (a client on another machine); a SABnzbd that is running but silent for '+String((dw.marks||{}).frozen||10)+' minutes is ended and started again. SABnzbd with work '
         +'waiting that fetches nothing for '+String((dw.marks||{}).hung||10)+' minutes is paused and resumed, and '
         +'restarted if '+String((dw.marks||{}).restart||20)+' minutes pass with still nothing - at most one restart per half hour, '
         +'and a Pushover if three did not help. A single usenet download with no progress for '
@@ -52531,6 +52531,7 @@ async function loadArrsTab(refresh){
   const rank=k=>{ const a=attn[k]||{}, on=(k==='bcBox'||k==='samBox'||k==='fbBox')?true:!!d.toggles[k];
     // samBox and fbBox do not move: their state changes by itself, as a pass finds things,
     // and a card that changes places while it is being read is worse than one out of order
+    if(k==='download_watch') return -1;   // always first: if the downloaders are down nothing below matters
     if(k==='samBox'||k==='fbBox') return 20+order.indexOf(k);
     return (a.need?0:a.changed?1:on?2:3)*10+order.indexOf(k); };
   const parts=[['running', (d.stats.running?`<div class="dim" style="margin-bottom:8px">running: ${esc(d.stats.running)}…</div>`:'')], ['hooks', `<div style="border:1px solid var(--line);border-radius:8px;padding:10px 14px">

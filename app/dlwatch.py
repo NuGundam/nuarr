@@ -44,6 +44,7 @@ from .db import kv_get, kv_set
 
 POLL_S = 60.0
 DOWN_MIN = 3.0          # not answering this long -> start / restart
+FROZEN_MIN = 10.0       # SABnzbd running but its page silent this long -> kill and start
 HUNG_MIN = 10.0         # work waiting, nothing fetched this long -> pause + resume
 RESTART_MIN = 20.0      # still nothing -> restart the client
 FIX_COOL_S = 1800.0     # one restart per client per half hour
@@ -122,9 +123,34 @@ def _run(args: list, timeout: float = 60.0) -> tuple[int, str]:
         return 1, f"{type(e).__name__}: {e}"
 
 
+def _sab_pids() -> list:
+    rc, out = _run(["tasklist", "/FI", "IMAGENAME eq SABnzbd.exe", "/NH", "/FO", "CSV"], 20)
+    pids = []
+    for ln in out.splitlines() if rc == 0 else []:
+        f = [x.strip('"') for x in ln.split('","')]
+        if len(f) > 1 and f[0].lower().strip('"') == "sabnzbd.exe" and f[1].isdigit():
+            pids.append(int(f[1]))
+    return pids
+
+
 def _sab_running() -> bool:
-    rc, out = _run(["tasklist", "/FI", "IMAGENAME eq SABnzbd.exe", "/NH"], 20)
-    return rc == 0 and "sabnzbd.exe" in out.lower()
+    return bool(_sab_pids())
+
+
+def _kill_start_sab() -> tuple[bool, str]:
+    """SABnzbd is running and silent: end exactly its processes, start it again."""
+    pids = _sab_pids()
+    for pid in pids:
+        _run(["taskkill", "/PID", str(pid), "/F"], 30)
+    for _ in range(20):
+        if not _sab_pids():
+            break
+        time.sleep(1)
+    if _sab_pids():
+        return False, "SABnzbd was frozen and could not be ended"
+    time.sleep(3)
+    ok, what = _start_sab()
+    return ok, ("SABnzbd was frozen - ended it and started it again" if ok else "SABnzbd was frozen and ended, but " + what)
 
 
 # ------------------------------------------------------------- reading -----
@@ -199,10 +225,17 @@ def _fix_down(c: dict, m: dict, mins: float) -> str:
     local = bool(_sab_key_local(c["host"])) if c["impl"] == "Sabnzbd" else False
     if c["impl"] == "Sabnzbd" and local:
         if _sab_running():
-            return "its program is running but its page does not answer - left for you"
-        if not _auto():
-            return "would start SABnzbd"
-        ok, what = _start_sab()
+            # FROZEN, NOT STOPPED (Erik, 2026-12-11: "add the kill and restart").
+            # A busy SABnzbd can miss a few looks; ten silent minutes is not busy.
+            if mins < FROZEN_MIN:
+                return f"its program is running but its page does not answer - ended and restarted at {FROZEN_MIN:.0f} min"
+            if not _auto():
+                return "would end the frozen SABnzbd and start it again"
+            ok, what = _kill_start_sab()
+        else:
+            if not _auto():
+                return "would start SABnzbd"
+            ok, what = _start_sab()
     else:
         if not _auto():
             return "would restart its container"
@@ -394,4 +427,4 @@ def snapshot() -> dict:
     return {"stats": {k: v for k, v in STATS.items() if k != "tell"},
             "clients": sorted(CLIENTS.values(), key=lambda r: r["name"]),
             "events": events()[:EVENTS_KEEP], "auto": _auto(),
-            "marks": {"down": DOWN_MIN, "hung": HUNG_MIN, "restart": RESTART_MIN, "job_h": JOB_STALL_H}}
+            "marks": {"frozen": FROZEN_MIN, "down": DOWN_MIN, "hung": HUNG_MIN, "restart": RESTART_MIN, "job_h": JOB_STALL_H}}
