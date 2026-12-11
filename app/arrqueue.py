@@ -268,6 +268,13 @@ def _stalled(arrs, ids: set) -> dict:
         kv_set(KV_STALL, json.dumps(mem))
     except Exception:                                            # noqa: BLE001
         pass
+    # A USENET JOB GOING NOWHERE is the same dead download - the downloader
+    # watch keeps that clock (dlwatch.py), since SABnzbd has no "stalled".
+    try:
+        from . import dlwatch
+        out.update(dlwatch.sab_stalled(ids))
+    except Exception as e:                                       # noqa: BLE001
+        STATS["detail"].append(f"usenet stalls: {type(e).__name__}: {e}"[:160])
     return out
 
 
@@ -1138,6 +1145,16 @@ class _QBit:
             return r.read().decode()
 
     def login(self):
+        # THE ARR HIDES THE PASSWORD ("********"), so a login with it is refused
+        # by a qBittorrent that would have let this machine in without one (its
+        # auth whitelist). From 2026-12-04, when qBittorrent moved to NU-Docker,
+        # until 12-11 every sweep ended "login refused". Ask first whether a
+        # login is needed at all.
+        try:
+            if self._req("/app/version").strip().startswith("v"):
+                return True
+        except Exception:                                        # noqa: BLE001
+            pass
         t = self._req("/auth/login", urllib.parse.urlencode(
             {"username": self.c["user"], "password": self.c["pw"]}).encode())
         return t.strip() == "Ok."
@@ -1149,10 +1166,23 @@ class _QBit:
         # after it completed and the seeding limits set in qBittorrent never
         # got a say. qBittorrent stops a torrent itself when its ratio or
         # seeding time is reached; that is the signal this waits for.
+        # STOP SEEDING ONCE IT IS FINISHED WITH (Erik, 2026-12-11): with the
+        # arrs.stop_seeding switch on, a finished torrent no arr tracks any
+        # more goes whether or not qBittorrent is still seeding it. Off, the
+        # rule above holds and qBittorrent's own limits decide.
+        from .gate import get_toggle
+        states = ("stoppedUP", "pausedUP")
+        if get_toggle("arrs.stop_seeding"):
+            states += ("uploading", "stalledUP", "queuedUP", "forcedUP")
         rows = json.loads(self._req("/torrents/info") or "[]")
         return [t for t in rows if str(t.get("category") or "").lower() in cats
                 and t.get("progress", 0) >= 1.0
-                and t.get("state") in ("stoppedUP", "pausedUP")]
+                and t.get("state") in states]
+
+    def unfinished(self, cats: set) -> list:
+        rows = json.loads(self._req("/torrents/info") or "[]")
+        return [t for t in rows if str(t.get("category") or "").lower() in cats
+                and float(t.get("progress") or 0) < 1.0]
 
     def stalled(self, ids: set) -> dict:
         """{hash: progress} for the arrs' torrents that qBittorrent calls
@@ -1187,6 +1217,13 @@ class _Sab:
 
     def remove(self, ids: list):
         self._get(mode="history", name="delete", value=",".join(ids), del_files=1)
+
+    def queued(self, cats: set) -> list:
+        q = self._get(mode="queue", limit=1000).get("queue") or {}
+        return [s for s in q.get("slots") or [] if str(s.get("cat") or "").lower() in cats]
+
+    def remove_queued(self, ids: list):
+        self._get(mode="queue", name="delete", value=",".join(ids), del_files=1)
 
 
 def _sweep_clients(arrs, tracked: set) -> tuple[int, list, list]:
@@ -1227,7 +1264,57 @@ def _sweep_clients(arrs, tracked: set) -> tuple[int, list, list]:
                               "why": "completed in the client, no arr tracks it"} for x in gone]
         except Exception as e:                                   # noqa: BLE001
             lines.append(f"{c['name']}: {type(e).__name__}: {e}"[:160])
+        # STILL DOWNLOADING, AND NOBODY WANTS IT. The arr dropped the entry
+        # (a better release landed, the item was removed) and the client was
+        # never told: the download carries on, lands, and is an orphan. One
+        # that no arr has tracked for ORPHAN_MIN minutes is removed now.
+        try:
+            if c["impl"] == "QBittorrent":
+                q = _QBit(c)
+                live = {str(t.get("hash") or "").upper(): (t, t.get("name") or "")
+                        for t in (q.unfinished(c["cats"]) if q.login() else [])}
+            elif c["impl"] == "Sabnzbd":
+                s = _Sab(c)
+                live = {str(x.get("nzo_id") or "").upper(): (x, x.get("filename") or "")
+                        for x in s.queued(c["cats"])}
+            else:
+                live = {}
+            gone = _orphans_due(c["name"], {k: v for k, v in live.items() if k not in tracked})
+            if gone:
+                if c["impl"] == "QBittorrent":
+                    q.remove([live[k][0]["hash"] for k in gone])
+                else:
+                    s.remove_queued([live[k][0]["nzo_id"] for k in gone])
+                n += len(gone)
+                why = f"still downloading, no arr has tracked it for {ORPHAN_MIN:.0f} min"
+                lines += [f"{c['name']}: removed {live[k][1][:70]} ({why})" for k in gone]
+                rows += [{"at": time.time(), "arr": "", "title": live[k][1], "client": c["name"],
+                          "why": why, "kind": "orphan"} for k in gone]
+        except Exception as e:                                   # noqa: BLE001
+            lines.append(f"{c['name']}: orphan sweep: {type(e).__name__}: {e}"[:160])
     return n, lines, rows
+
+
+ORPHAN_MIN = 30.0
+KV_ORPHAN = "arrqueue.orphan"     # {client: {download id: first seen untracked}}
+
+
+def _orphans_due(client: str, untracked: dict) -> list:
+    """The untracked downloads of one client that have been untracked for
+    ORPHAN_MIN minutes. One seen tracked again starts over."""
+    try:
+        mem = json.loads(kv_get(KV_ORPHAN) or "{}")
+    except Exception:                                            # noqa: BLE001
+        mem = {}
+    now = time.time()
+    old = mem.get(client) or {}
+    cur = {k: float(old.get(k) or now) for k in untracked}
+    mem[client] = cur
+    try:
+        kv_set(KV_ORPHAN, json.dumps(mem))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return [k for k, t in cur.items() if now - t >= ORPHAN_MIN * 60]
 
 
 # ------------------------------------------------------------ the pass -----

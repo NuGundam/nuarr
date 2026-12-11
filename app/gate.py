@@ -288,6 +288,12 @@ class GateStatus:
 
 # ------------------------------------------------------------- toggles ----
 DEFAULTS = {
+    # The downloader watch may act (pause/resume, restart, start) on a client
+    # that is down or hung. Off, it only reports. dlwatch.py
+    "arrs.download_watch": "1",
+    # A finished torrent no arr tracks any more is removed even while
+    # qBittorrent is still seeding it. arrqueue._QBit.finished
+    "arrs.stop_seeding": "1",
     # A series TheTVDB re-added under a new id is re-linked in Sonarr. On by
     # default: it only acts on a single exact title-and-year match. tvdbfix.py
     "arrs.tvdb_fix": "1",

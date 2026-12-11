@@ -1104,6 +1104,8 @@ async def _startup() -> None:
     asyncio.create_task(arrguard.watch())
     from . import arrqueue as _arrqueue
     asyncio.create_task(_arrqueue.watch())
+    from . import dlwatch as _dlwatch
+    asyncio.create_task(_dlwatch.watch())
     from . import prowlsearch as _prowlsearch
     asyncio.create_task(_prowlsearch.watch())
     # FULLER COPIES' AUTO BACKLOG: off until switched on in the Bitrate check.
@@ -3138,6 +3140,8 @@ def api_arrguard():
                         "trash_anime": gate.get_toggle("arrs.trash_anime"),
                         "release_ban": gate.get_toggle("arrs.release_ban"),
                         "queue_janitor": gate.get_toggle("arrs.queue_janitor"),
+                        "download_watch": gate.get_toggle("arrs.download_watch"),
+                        "stop_seeding": gate.get_toggle("arrs.stop_seeding"),
                         "tvdb_fix": gate.get_toggle("arrs.tvdb_fix"),
                         "prowlarr_search": gate.get_toggle("arrs.prowlarr_search"),
                         },
@@ -3145,6 +3149,7 @@ def api_arrguard():
             "prowlarr_search": _prowlsearch_snapshot(),
             "release_ban": _arrban_snapshot(),
             "queue_janitor": _arrqueue_snapshot(),
+            "download_watch": _dlwatch_snapshot(),
             # The names each job works on, so the page can show and edit them
             # instead of shipping one machine's profile names as a constant.
             "split_profiles": arrguard.targets_2160(),
@@ -3175,6 +3180,14 @@ def _tvdbfix_snapshot() -> dict:
         return tvdbfix.snapshot()
     except Exception as e:                                       # noqa: BLE001
         return {"error": f"{type(e).__name__}: {e}", "stats": {}, "recent": []}
+
+
+def _dlwatch_snapshot() -> dict:
+    try:
+        from . import dlwatch
+        return dlwatch.snapshot()
+    except Exception as e:
+        return {"stats": {}, "clients": [], "events": [], "error": f"{type(e).__name__}: {e}"}
 
 
 def _arrqueue_snapshot() -> dict:
@@ -3380,7 +3393,8 @@ async def api_arrguard_choices(job: str):
     return out
 
 
-_ARR_JOBS = ("profile_guard", "trash_anime", "release_ban", "queue_janitor", "tvdb_fix", "prowlarr_search")
+_ARR_JOBS = ("profile_guard", "trash_anime", "release_ban", "queue_janitor", "tvdb_fix", "prowlarr_search",
+             "download_watch", "stop_seeding")
 
 
 @app.post("/api/arrguard/toggle")
@@ -3408,6 +3422,9 @@ async def api_arrguard_run(job: str):
     if job == "queue_janitor":
         from . import arrqueue
         return {"result": await arrqueue.run()}
+    if job == "download_watch":
+        from . import dlwatch
+        return {"result": await dlwatch.run()}
     if job == "tvdb_fix":
         from . import tvdbfix
         return {"result": await tvdbfix.run()}
@@ -52407,6 +52424,7 @@ async function loadArrsTab(refresh){
   // something waiting on a decision rises to the top, then one that changed
   // something lately, then the rest; switched-off scripts sink to the bottom.
   const now=Date.now()/1000, rbs=d.release_ban||{}, qjs=d.queue_janitor||{};
+  const dw=d.download_watch||{}, dwBad=(dw.clients||[]).filter(c=>c.state==='down'||c.state==='hung');
   let bcOpen=0; try{ const b=await (await fetch('/api/bitcut')).json(); bcOpen=(b.rows||[]).filter(r=>r.state==='open').length; }catch(e){}
   const recent=st=>st&&st.last_run&&now-st.last_run<6*3600;
   const attn={
@@ -52416,6 +52434,8 @@ async function loadArrsTab(refresh){
                  changed:recent(t)&&(+t.updated||0)>0?`updated ${t.updated}`:''},
     release_ban:{need:((rbs.collisions||{}).left||0)>0?`${rbs.collisions.left} collision${rbs.collisions.left===1?'':'s'} to settle`:'',
                  changed:(rbs.rows||[]).some(r=>r.added_at&&now-r.added_at<6*3600)?'new bans lately':''},
+    download_watch:{need:dwBad.length?dwBad.map(c=>c.name+' '+(c.state==='down'?'not answering':'hung')).join(', '):'',
+                    changed:(dw.events||[]).some(e=>now-e.at<6*3600)?'acted lately':''},
     queue_janitor:{need:(qjs.kicked||{}).why?'stopped - see why':'',
                    changed:recent(qjst)&&(+qjst.removed||0)>0?`removed ${qjst.removed}`:''},
     prowlarr_search:{need:'', changed:((d.prowlarr_search||{}).active||[]).length?'searching now':(recent((d.prowlarr_search||{}).stats)&&(+((d.prowlarr_search||{}).stats||{}).pushed||0)>0?'pushed releases lately':'')},
@@ -52462,6 +52482,19 @@ async function loadArrsTab(refresh){
         {label:'Profiles to score on (empty = every profile in that arr)',
          kind:'release_ban', names:rb.profiles||{},
          empty:'', adder:banList(rb)})],
+    ['download_watch', job('download_watch','Downloader watch: are the download clients up and moving',
+        'Every minute each download client the arrs use is asked whether it answers and whether it is '
+        +'actually fetching. One that does not answer for '+String((dw.marks||{}).down||3)+' minutes is started '
+        +'(SABnzbd on this machine) or its container restarted (a client on another machine). SABnzbd with work '
+        +'waiting that fetches nothing for '+String((dw.marks||{}).hung||10)+' minutes is paused and resumed, and '
+        +'restarted if '+String((dw.marks||{}).restart||20)+' minutes pass with still nothing - at most one restart per half hour, '
+        +'and a Pushover if three did not help. A single usenet download with no progress for '
+        +String((dw.marks||{}).job_h||2)+' hours is handed to the queue janitor, which removes it, blocklists it and has the arr '
+        +'search again, as it does for stalled torrents. The janitor also removes a download that is still running '
+        +'but that no arr has tracked for 30 minutes. A client you paused yourself is left alone. '
+        +'Switched off, this still watches and only says what it would have done.',
+        d.toggles.download_watch, dw.stats||{},
+        {label:'', kind:'download_watch', names:{}, empty:'', adder:dwList(dw, d.toggles.stop_seeding)})],
     ['queue_janitor', job('queue_janitor','Queue janitor: downloads the arrs finished with but never let go of',
         'A download that completes and then cannot be imported - a better release '
         +'landed first so it is "not a Custom Format upgrade", or the import already '
@@ -52494,7 +52527,7 @@ async function loadArrsTab(refresh){
         d.toggles.prowlarr_search, (d.prowlarr_search||{}).stats||{},
         {label:'', kind:'prowlarr_search', names:{}, empty:'', adder:psList(d.prowlarr_search||{})})],
   ];
-  const order=['profile_guard','trash_anime','release_ban','queue_janitor','prowlarr_search','samBox','fbBox','bcBox'];
+  const order=['download_watch','profile_guard','trash_anime','release_ban','queue_janitor','prowlarr_search','samBox','fbBox','bcBox'];
   const rank=k=>{ const a=attn[k]||{}, on=(k==='bcBox'||k==='samBox'||k==='fbBox')?true:!!d.toggles[k];
     // samBox and fbBox do not move: their state changes by itself, as a pass finds things,
     // and a card that changes places while it is being read is worse than one out of order
@@ -53193,6 +53226,32 @@ function psList(ps){
     <div id="psLive">${psLiveHtml(ps)}</div>
     <div id="psHead" style="font-size:11px;font-weight:600">${psHead()}</div>
     <div id="psTable" style="margin-top:4px">${psTableHtml()}</div>
+  </div>`;
+}
+// ---- the downloader watch (dlwatch.py) ------------------------------------
+function dwList(dw, stopSeed){
+  const C={ok:'#3fb950',idle:'#8b949e',paused:'#e3b341',hung:'#e0575b',down:'#e0575b'};
+  const sz=b=>b>=1099511627776?(b/1099511627776).toFixed(1)+' TB':b>=1073741824?(b/1073741824).toFixed(1)+' GB':b>=1048576?(b/1048576).toFixed(0)+' MB':b>0?(b/1024).toFixed(0)+' KB':'0';
+  const rows=(dw.clients||[]).map(c=>`<tr>
+      <td style="padding:3px 8px 3px 0;white-space:nowrap"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${C[c.state]||'#8b949e'};margin-right:6px"></span><b>${esc(c.name)}</b>
+        <span class="dim">${esc(c.host||'')}</span></td>
+      <td style="padding:3px 8px;color:${C[c.state]||''}">${esc(c.say||c.state)}</td>
+      <td style="padding:3px 8px;white-space:nowrap">${c.speed!=null?sz(c.speed)+'/s':''}</td>
+      <td style="padding:3px 8px;white-space:nowrap">${c.jobs!=null?`${c.jobs} waiting${c.left?' · '+sz(c.left)+' left':''}`:''}${c.seeding?` · ${c.seeding} seeding`:''}</td>
+      <td style="padding:3px 0 3px 8px" class="dim">${esc(c.did||'')}${(c.stalled||[]).length?`${c.did?'<br>':''}no progress for hours: ${c.stalled.map(esc).join(', ')}`:''}</td>
+    </tr>`).join('');
+  const ev=(dw.events||[]).slice(0,12).map(e=>`<div><span class="dim" title="${esc(new Date(e.at*1000).toLocaleString())}">${ago(e.at)}</span>
+      <b>${esc(e.client)}</b> <span style="color:${e.ok?'':'#e0575b'}">${esc(e.what)}</span></div>`).join('');
+  return `<div style="margin-top:8px;border-top:1px solid var(--line);padding-top:8px;font-size:11px">
+    ${dw.error?`<div class="err">${esc(dw.error)}</div>`:''}
+    ${rows?`<table style="border-collapse:collapse;width:100%">${rows}</table>`:'<span class="dim">not looked yet - the first look is four minutes after nuarr starts</span>'}
+    <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+      <span class="pill ${stopSeed?'p-ok':'p-dim'}" style="cursor:pointer"
+        title="${stopSeed?'a finished torrent no arr tracks is removed even while still seeding':'a finished torrent is left until qBittorrent stops seeding it by its own limits'}"
+        onclick="arrsToggle('stop_seeding',${stopSeed?0:1})">stop seeding when finished ${stopSeed?'ON':'off'}</span>
+      <span class="dim">a finished torrent is removed once the arr has imported it and let go, ten minutes after it completes</span>
+    </div>
+    ${ev?`<div style="margin-top:8px"><div style="font-weight:600;margin-bottom:2px">What it did</div>${ev}</div>`:''}
   </div>`;
 }
 function qjList(qj){
