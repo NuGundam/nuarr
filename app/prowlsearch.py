@@ -24,6 +24,7 @@ their own searches have not filled.
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import re
 import time
@@ -271,7 +272,9 @@ def _pack_beats(pack: dict, best_single: dict | None, season_files: list, prof: 
         fr = prof["rank"].get(fq, -1)
         fs = int(f.get("customFormatScore") or 0)
         if (pack["qrank"], pack["score"]) < (fr, fs):
-            worse.append(f"S{f.get('seasonNumber'):02d}E{f.get('episodeNumber'):02d} {fq} {fs:,}")
+            # an episode FILE carries no episodeNumber (only the episode does) -
+            # formatting it as one crashed every pack check with a worse file
+            worse.append(f"{os.path.basename(str(f.get('relativePath') or f.get('path') or '?'))[:60]} {fq} {fs:,}")
     if worse:
         return ""
     n = len(season_files)
