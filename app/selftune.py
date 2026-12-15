@@ -617,6 +617,29 @@ BOOST_CPU_ROOM = 60.0               # box CPU below this to add a slot
 BOOST_CPU_BACK = 80.0               # at or above this a slot is taken back each minute
 BOOST_RAM_ROOM = 74.0               # box RAM used below this to add one
 BOOST_RAM_BACK = 80.0
+# FOLLOWS THE BOX (2026-12-14): 74 / 80 % used were 16.6 / 12.8 GB free on
+# 64 GB. Each is now the stricter of that share and that amount, so a big box
+# is not held back with 30 GB still free. hwwatch calls retune_ram() on change.
+BOOST_RAM_FREE = {"room": (26.0, 16.6), "back": (20.0, 12.8)}   # % free, GB free
+
+
+def retune_ram(total_gb: float | None = None) -> str:
+    global BOOST_RAM_ROOM, BOOST_RAM_BACK
+    if not total_gb:
+        try:
+            import psutil
+            total_gb = psutil.virtual_memory().total / 2 ** 30
+        except Exception:                                        # noqa: BLE001
+            return ""
+    t = float(total_gb)
+    f = {k: min(p, gb / t * 100.0) for k, (p, gb) in BOOST_RAM_FREE.items()}
+    BOOST_RAM_ROOM = round(100.0 - f["room"], 1)
+    BOOST_RAM_BACK = round(100.0 - f["back"], 1)
+    return (f"headroom boost for {t:.0f} GB: adds while RAM under {BOOST_RAM_ROOM:g} % used, "
+            f"backs off at {BOOST_RAM_BACK:g} %")
+
+
+retune_ram()
 BOOST: dict = {}                    # pool -> live state (not saved)
 BOOST_LOG: list = []                # newest last, in memory
 

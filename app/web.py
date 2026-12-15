@@ -985,6 +985,10 @@ async def _startup() -> None:
     # and keeps what is clearly faster (Erik, 2026-12-02 - "RSI").
     from . import selftune
     asyncio.create_task(selftune.watch())
+    # What nuarr runs on: soft fingerprints of every device and program it
+    # depends on, a hard check + re-size for whatever changed (2026-12-14).
+    from . import hwwatch as _hww
+    asyncio.create_task(_hww.watch())
     # The scorecard's second stage: measured groups -> three nuarr-owned
     # custom formats per arr, scored per profile. Writes only once armed.
     from . import grouptier
@@ -12341,6 +12345,19 @@ def api_groups_pause(on: int = 1):
     from . import groupscore
     groupscore.set_paused(bool(on))
     return {"paused": groupscore.paused()}
+
+
+@app.get("/api/hwwatch")
+def api_hwwatch():
+    from . import hwwatch
+    return hwwatch.snapshot()
+
+
+@app.post("/api/hwwatch/run")
+async def api_hwwatch_run(hard: int = 0):
+    from . import hwwatch
+    r = await asyncio.to_thread(hwwatch.run_pass, bool(hard))
+    return {**r, **hwwatch.snapshot()}
 
 
 @app.get("/api/selftune")
@@ -54909,7 +54926,46 @@ function paintWorkers(){
     const wb=document.getElementById('workers');
     if(wb){ const d=document.createElement('div'); d.id='stBox'; d.innerHTML=_stHtml; wb.appendChild(d); }
     stLoad();
+    if(wb){ const h=document.createElement('div'); h.id='hwBox'; h.innerHTML=_hwHtml; wb.appendChild(h); }
+    hwLoad();
   }
+}
+// ---- what nuarr runs on (hwwatch.py) ----
+let _hwHtml='', _hwBusy=false;
+async function hwLoad(run){
+  if(_hwBusy) return; _hwBusy=true;
+  try{
+    const r = run===undefined ? await fetch('/api/hwwatch')
+                              : await fetch('/api/hwwatch/run?hard='+(run?1:0), {method:'POST'});
+    _hwHtml=hwPaint(await r.json());
+  }catch(e){}
+  finally{ _hwBusy=false; }
+  const el=document.getElementById('hwBox'); if(el) el.innerHTML=_hwHtml;
+}
+function hwPaint(d){
+  const when=t=>t?new Date(t*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+  const S=d.state||{};
+  let grp='';
+  const rows=(d.rows||[]).map(r=>{
+    const head = r.group!==grp ? (grp=r.group, `<tr class="dim"><td colspan="3" style="padding-top:6px"><b>${esc(r.group)}</b></td></tr>`) : '';
+    const recent = r.changed && (Date.now()/1000 - r.changed) < 7*86400;
+    const st = !r.answer ? `<span style="color:#e8a33d">${esc(r.error||'not answering')}</span>`
+      : recent ? `<span style="color:#6fdc8c">changed ${when(r.changed)}${r.was?' (was '+esc(r.was)+')':''}</span>`
+      : `<span class="dim">checked ${when(r.checked)}</span>`;
+    return head+`<tr><td style="padding-right:12px;white-space:nowrap">${esc(r.name)}</td>
+      <td style="padding-right:12px">${esc(r.now||'-')}</td><td>${st}</td></tr>`;
+  }).join('');
+  const ev=(d.events||[]).slice(0,6).map(e=>`<div style="margin-top:2px"><span class="dim">${when(e.at)}</span>
+      <b>${esc(e.name)}</b> ${esc(e.what)} <span class="dim">- ${esc((e.done||[]).join('; '))}</span></div>`).join('');
+  return `<div style="margin:10px 14px 12px;padding-top:8px;border-top:1px dashed var(--line,#333);font-size:11.5px">
+    <b>What nuarr runs on</b> <span class="dim" style="font-size:11px">- every ${Math.round((d.soft_s||600)/60)} min and at
+      each start a cheap look at each device and program nuarr depends on; anything that changed (also while nuarr was off)
+      gets a full check, and nuarr re-sizes itself for it: worker counts, memory marks, encoder tests, Whisper's device.
+      ${S.at?'Last look '+when(S.at)+' ('+esc(S.last||'')+', '+S.took_s+' s).':''}</span>
+    <span style="margin-left:8px"><button class="btn" onclick="hwLoad(false)" ${S.running?'disabled':''}>Look now</button>
+      <button class="btn" onclick="hwLoad(true)" title="Run the full check on every item, changed or not" ${S.running?'disabled':''}>Full check all</button></span>
+    <table style="font-size:11.5px;margin-top:4px;width:auto">${rows||'<tr><td class="dim">first look not taken yet</td></tr>'}</table>
+    ${ev?'<div style="margin-top:6px"><b>Changes</b>'+ev+'</div>':''}</div>`;
 }
 // ---- the self-tuner (selftune.py) ----
 let _stHtml='', _stBusy=false;

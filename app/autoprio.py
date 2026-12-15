@@ -61,6 +61,37 @@ ORDER = ["", "half", "two", "one"]                # loosest to strictest
 # Now Half under 20 % free (51 GB used), Two under 16 % (53.5 GB), One under
 # 13 % (55.4 GB) - the strictest tier is in force by the point it bogs.
 MARKS = {"half": (35.0, 25.0, 20.0), "two": (55.0, 50.0, 16.0), "one": (75.0, 75.0, 13.0)}
+# MEMORY MARKS FOLLOW THE BOX (Erik, 2026-12-14). The percentages above were
+# tuned on 64 GB, where 20 / 16 / 13 % free is 12.8 / 10.2 / 8.3 GB. What
+# bogs a machine is running out of an amount of memory, not a share of it, so
+# each mark is the smaller of its percentage and that amount: a 16 GB box
+# keeps the percentages (3.2 / 2.6 / 2.1 GB), a 128 GB box keeps the amounts
+# (10 / 8 / 6.5 % free). hwwatch calls retune() when the memory changes.
+RAM_MARKS = {"half": (20.0, 12.8), "two": (16.0, 10.2), "one": (13.0, 8.3)}   # % free, GB free
+RAM_TOTAL_GB = 0.0
+
+
+def retune(total_gb: float | None = None) -> str:
+    """Set the memory column of MARKS for this much memory. Returns a line."""
+    global RAM_TOTAL_GB
+    if not total_gb:
+        try:
+            import psutil
+            total_gb = psutil.virtual_memory().total / 2 ** 30
+        except Exception:                                        # noqa: BLE001
+            return ""
+    RAM_TOTAL_GB = float(total_gb)
+    bits = []
+    for t, (pct, gb) in RAM_MARKS.items():
+        v = round(min(pct, gb / RAM_TOTAL_GB * 100.0), 1)
+        c, g, _r = MARKS[t]
+        MARKS[t] = (c, g, v)
+        bits.append(f"{NAMES_SHORT[t]} under {v:g} % ({v * RAM_TOTAL_GB / 100:.1f} GB)")
+    return f"memory marks for {RAM_TOTAL_GB:.0f} GB: " + ", ".join(bits)
+
+
+NAMES_SHORT = {"half": "Half", "two": "Two", "one": "One"}
+retune()
 NAMES = {"": "Normal", "half": "Half", "two": "Two", "one": "One"}
 _SKIP_GPU = ("ollama", "llama-server")
 
