@@ -824,6 +824,8 @@ async def _startup() -> None:
         from . import sublearn as _sl
         _sl.init()
         asyncio.create_task(_sl.watch())
+        from . import submake_redo as _sr
+        asyncio.create_task(_sr.watch())
         # THE SECOND OPINION: the three engines settle the board's unsure rows.
         from . import subverify as _sv
         _sv.init()
@@ -11561,6 +11563,23 @@ async def api_plex_markers_run():
     return await plexmarkers.run_once()
 
 
+@app.get("/api/submake/redo")
+def api_submake_redo():
+    """The list of nuarr's own tracks waiting to be made again."""
+    from . import submake_redo
+    return submake_redo.status()
+
+
+@app.post("/api/submake/redo")
+async def api_submake_redo_add(request: Request):
+    """Body {"ids": [...], "since": epoch} adds to it; {"clear": true} empties it."""
+    from . import submake_redo
+    body = await request.json()
+    if body.get("clear"):
+        return submake_redo.clear()
+    return submake_redo.add(body.get("ids") or [], float(body.get("since") or time.time()))
+
+
 @app.get("/api/submake/timing")
 def api_submake_timing():
     """Where the Subtitle maker's time goes, stage by stage."""
@@ -11917,13 +11936,16 @@ async def api_submake_restyle(group: str = ""):
 
 
 @app.post("/api/submake")
-async def api_submake_add(file_id: str, overwrite: int = 0, quiet: int = 0):
+async def api_submake_add(file_id: str, overwrite: int = 0, quiet: int = 0,
+                          priority: int = 100):
     """Queue English subtitles for these files (comma-separated ids).
-    quiet=1: a big batch - under the normal work, no phone alert per file."""
+    quiet=1: a big batch - no phone alert per file, at `priority` (a HIGHER
+    number waits longer; new files' own makes are at 20 and 80)."""
     from . import submake
     ids = [int(x) for x in str(file_id).split(",") if x.strip().isdigit()]
     if quiet:
-        return submake.enqueue(ids, overwrite=bool(overwrite), by="remake (library)", priority=55)
+        return submake.enqueue(ids, overwrite=bool(overwrite), by="remake (library)",
+                               priority=int(priority))
     return submake.enqueue(ids, overwrite=bool(overwrite))
 
 

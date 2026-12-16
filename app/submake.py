@@ -1021,6 +1021,16 @@ def _mkvj(path: str) -> dict:
     return json.loads(r.stdout or "{}")
 
 
+def _read_time(path: str) -> int:
+    """Seconds allowed for reading one track out of a file. ffmpeg reads the
+    WHOLE file to get at a subtitle: a 20 GB film on a busy disk ran past a
+    fixed 300 s (Goblet of Fire, 2026-12-16). 20 MB/s is a disk at its worst."""
+    try:
+        return max(300, int(os.path.getsize(path) / 20e6))
+    except OSError:
+        return 300
+
+
 def _style_of_track(path: str, t: dict, sub_ord: int) -> str:
     from .jobs import _ffmpeg_exe
     from .config import quiet_run
@@ -1028,7 +1038,7 @@ def _style_of_track(path: str, t: dict, sub_ord: int) -> str:
     if "SubRip" in (t.get("codec") or ""):
         return "plain"
     r = quiet_run([_ffmpeg_exe(), "-v", "error", "-i", path, "-map", f"0:s:{sub_ord}", "-f", "ass", "-"],
-                  capture_output=True, timeout=300)
+                  capture_output=True, timeout=_read_time(path))
     m = __import__("re").search(r"; nuarr style: (\w+)", r.stdout.decode("utf-8", "replace")[:3000])
     return m.group(1) if m else "?"
 
@@ -1250,12 +1260,15 @@ def restyle_one(file_id: int, style: str = "", srt_text: str = "", add: bool = F
         return {"ok": False, "why": "cannot tell which English track is the one nuarr made - left alone"}
     if pick:
         ordn, t = pick
-        was = _style_of_track(path, t, ordn)
+        # WITH NEW TEXT IN HAND the old track is only thrown away, so it is not
+        # read: that was the whole file read twice for nothing.
+        was = "earlier" if srt_text else _style_of_track(path, t, ordn)
         if was == style and not srt_text and not force:
             return {"ok": True, "same": True, "why": "already in that style"}
         fmt = "srt" if "SubRip" in (t.get("codec") or "") else "ass"
-        raw = quiet_run([_ffmpeg_exe(), "-v", "error", "-i", path, "-map", f"0:s:{ordn}", "-f", fmt, "-"],
-                        capture_output=True, timeout=300).stdout.decode("utf-8", "replace")
+        raw = "" if srt_text else quiet_run(
+            [_ffmpeg_exe(), "-v", "error", "-i", path, "-map", f"0:s:{ordn}", "-f", fmt, "-"],
+            capture_output=True, timeout=_read_time(path)).stdout.decode("utf-8", "replace")
         srt = srt_text or (raw if fmt == "srt" else substyle.ass_to_srt(raw))
     else:
         # ADDING, not replacing: the file has no track of nuarr's yet
