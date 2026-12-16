@@ -284,15 +284,92 @@ WEAK_WPS = 0.9            # words a second below which a stretch of 3 s+ is aske
 WEAK_LOGPROB = -0.8
 
 
+# A LINE STARTS WHEN ITS WORDS DO (2026-12-16). A line used to take the times
+# of the sound stretch it was heard in. In plain dialogue that is the same
+# thing; in a quiet scene the detector opens on breath, a creature, a crowd,
+# and "Father, unwillingly given" stood on the screen for 18 s (Harry Potter
+# and the Goblet of Fire). Whisper's word times are asked for now and the line
+# is cut from them: a pause of CUT_GAP_S ends a line, so does a full one.
+# Translations too: a translated word has no moment of its own, but each phrase
+# lands on the speech it came from (Maquia: "What are you doing?" 87.3 s before,
+# 109.9 s now, spoken at 110.7), so there a line never runs over two phrases.
+CUT_GAP_S = 0.8
+CUT_CHARS = 84
+CUT_LEAD_S = 0.1
+
+
+def _seg_words(segs, off=0.0):
+    """[(text, start, end)]. Whisper stretches a word beside a pause over the
+    pause; one longer than 0.6 s is taken to start half a second before it ends."""
+    out = []
+    for x in segs:
+        for w in (getattr(x, "words", None) or []):
+            a, b = off + w.start, off + w.end
+            if b - a > 0.6 + 0.03 * len(w.word):
+                a = b - 0.5
+            out.append((w.word, a, b))
+    return out
+
+
+def _cut(words):
+    """[[start, end, text]] - lines cut from word times."""
+    lines, cur = [], []
+
+    def text(ws):
+        return re.sub(r"\s+", " ", "".join(w[0] for w in ws)).strip()
+
+    def flush(ws):
+        if ws and text(ws):
+            lines.append([max(0.0, ws[0][1] - CUT_LEAD_S), ws[-1][2], text(ws)])
+
+    for w in words:
+        if cur:
+            gap = w[1] - cur[-1][2]
+            ended = text(cur).endswith((".", "!", "?"))
+            # A WORD OR TWO STRANDED BEFORE A PAUSE in the middle of a sentence
+            # ("Bloody" 12 s before "hell") was placed at the noise the stretch
+            # opened on; it belongs with the words that follow.
+            if gap >= CUT_GAP_S and len(cur) <= 2 and not re.search(r"[.!?\u2026-]$", text(cur)) \
+                    and (gap >= 3 or not text(cur).endswith(",")):
+                d = w[1] - 0.05 - cur[-1][2]
+                cur = [(t, x + d, y + d) for t, x, y in cur]
+                gap = 0.05
+            if gap >= CUT_GAP_S or (ended and (gap >= 0.3 or len(text(cur)) >= 42)):
+                flush(cur)
+                cur = []
+            elif len(text(cur + [w])) > CUT_CHARS:
+                # full: break after the last comma or sentence end in the second half
+                k = next((i + 1 for i in range(len(cur) - 1, len(cur) // 2, -1)
+                          if cur[i][0].rstrip().endswith((",", ".", "!", "?", ";", ":"))), len(cur))
+                flush(cur[:k])
+                cur = cur[k:]
+        cur.append(w)
+    flush(cur)
+    # a line gone before it can be read joins the next one when they touch
+    out = []
+    for ln in lines:
+        p = out[-1] if out else None
+        if p and ln[0] - p[0] < 1.0 and len(p[2]) + len(ln[2]) < CUT_CHARS:
+            p[1], p[2] = ln[1], p[2] + " " + ln[2]
+        else:
+            out.append(ln)
+    return out
+
+
 def _one_stretch(m, audio, s, e, wlang, task, good):
     a, b = int(max(0, s - 0.15) * 16000), int((e + 0.15) * 16000)
     segs, _ = m.transcribe(audio[a:b], language=wlang, task=task, beam_size=5,
                            condition_on_previous_text=False, vad_filter=False,
+                           word_timestamps=True,
                            initial_prompt=_names_prompt())
     segs = [x for x in segs if not _leak(x.text)]
     # EACH SEGMENT ON ITS OWN. One mumbled clause used to throw away the
     # whole stretch - up to UTT_MAX_S of dialogue - with it.
-    return " ".join(x.text.strip() for x in segs if good(x)).strip()
+    segs = [x for x in segs if good(x)]
+    words = _seg_words(segs, a / 16000)
+    if task == "translate":
+        words = [_seg_words([x], a / 16000) for x in segs]
+    return " ".join(x.text.strip() for x in segs).strip(), words
 
 
 def _weak(segs, text, s, e):
@@ -325,6 +402,7 @@ def listen_stretches(m, audio, utt, wlang, task, good, stats=None):
             segs, _ = bp.transcribe(audio, language=wlang, task=task, beam_size=5,
                                     condition_on_previous_text=False, vad_filter=False,
                                     clip_timestamps=clips, without_timestamps=False,
+                                    word_timestamps=True,
                                     initial_prompt=_names_prompt(), batch_size=BATCH_SIZE)
             n = 0
             for x in segs:
@@ -340,7 +418,7 @@ def listen_stretches(m, audio, utt, wlang, task, good, stats=None):
                 text = " ".join(x.text.strip() for x in sg if good(x)).strip()
                 if _weak(sg, text, s, e):
                     retry.append(i)
-                got[i] = text
+                got[i] = (text, _seg_words([x for x in sg if good(x)]))
         except Exception as ex:                                  # noqa: BLE001
             say(note=f"batched listening failed ({type(ex).__name__}) - one at a time")
             retry, got = list(range(len(utt))), {}
@@ -353,11 +431,101 @@ def listen_stretches(m, audio, utt, wlang, task, good, stats=None):
                 note=(f"asking again: {k + 1} of {len(retry)} unclear stretches" if batch
                       else f"{k + 1} of {len(retry)} stretches"))
     for i, (s, e) in enumerate(utt):
-        if got.get(i):
-            out.append([s, e, got[i]])
+        text, words = got.get(i) or ("", [])
+        if not text:
+            continue
+        if stats is not None:
+            stats.setdefault("spans", []).append((s, e))
+        groups = words if words and isinstance(words[0], list) else [words]
+        cut = [ln for g in groups for ln in _cut(g)]
+        out += cut or [[s, e, text]]
     if stats is not None:
         stats.update(stretches=len(utt), retried=len(retry) if batch else 0)
     return out
+
+
+# THE DIALOGUE CHANNEL. A 5.1 film keeps its speech in the centre speaker and
+# its music and effects in the rest; mixing them down buries quiet lines. The
+# centre is listened to on its own when there is one and it is not near-empty
+# beside the mix (a stereo track blown up to 5.1 can leave it silent).
+CENTRE = os.environ.get("NUARR_SUBMAKE_MIX", "") != "1"
+CENTRE_MIN = 0.35
+
+
+def read_audio(src, aidx, ffmpeg):
+    import numpy as np
+
+    def get(extra):
+        r = subprocess.run([ffmpeg, "-v", "error", "-i", src, "-map", f"0:a:{int(aidx)}"] + extra +
+                           ["-ar", "16000", "-f", "f32le", "-"], capture_output=True)
+        return np.frombuffer(r.stdout, np.float32)
+
+    mix = get(["-ac", "1"])
+    if not CENTRE or not len(mix):
+        return mix
+    r = subprocess.run([ffmpeg, "-hide_banner", "-i", src], capture_output=True)
+    au = [ln for ln in r.stderr.decode("utf-8", "replace").splitlines() if re.search(r"Stream #0:.*Audio:", ln)]
+    if int(aidx) >= len(au) or not re.search(r"\b(5\.0|5\.1|6\.1|7\.1)\b", au[int(aidx)]):
+        return mix
+    c = get(["-af", "pan=mono|c0=FC"])
+    if len(c) < 0.98 * len(mix):
+        return mix
+    # over the second-long blocks where something is being heard at all
+    n = min(len(c), len(mix)) // 16000
+    rc = np.sqrt((c[:n * 16000].reshape(n, -1) ** 2).mean(1))
+    rm = np.sqrt((mix[:n * 16000].reshape(n, -1) ** 2).mean(1))
+    if np.percentile(rc, 75) < CENTRE_MIN * np.percentile(rm, 75):
+        return mix
+    say(note="5.1 audio - listening to the dialogue channel")
+    return c
+
+
+# HEARD AGAIN WHERE IT MAY REALLY BE (2026-12-16). Word times fail in the one
+# place they matter most: a stretch that opens on noise and speaks later can
+# have its words pinned to the noise ("Think, Neville, think." 9 s early). So
+# a line with SETTLE_GAP_S or more of nothing after it is tested: the rest of
+# the stretch is listened to without it. The same words heard there, and not
+# heard where the line stands, move the line.
+SETTLE_GAP_S = 1.5
+
+
+def settle(m, audio, out, utt, wlang, good):
+    import bisect
+    us = [u[0] for u in utt]
+    dur = len(audio) / 16000
+    out.sort(key=lambda x: x[0])
+
+    def hear(a, b):
+        segs, _ = m.transcribe(audio[int(max(0, a) * 16000):int(b * 16000)], language=wlang, beam_size=5,
+                               condition_on_previous_text=False, vad_filter=False, word_timestamps=True)
+        segs = [x for x in segs if good(x)]
+        return " ".join(x.text.strip() for x in segs), _seg_words(segs, max(0, a))
+
+    asked = moved = 0
+    for i, ln in enumerate(out):
+        for _ in range(3):
+            k = bisect.bisect_right(us, ln[0] + 0.3) - 1
+            end = utt[k][1] if k >= 0 and ln[0] < utt[k][1] else ln[0] + 15.0
+            if i + 1 < len(out):
+                end = min(end, out[i + 1][0])
+            end = min(end, ln[1] + 25.0, dur)
+            if end - ln[1] < SETTLE_GAP_S:
+                break
+            asked += 1
+            t2, w2 = hear(ln[1] + 0.05, end + 0.15)
+            n = len(ln[2].split())
+            if not w2 or sim(" ".join(t2.split()[:n + 1]), ln[2]) < 0.7 and sim(t2, ln[2]) < 0.7:
+                break
+            t1, _w = hear(ln[0] - 0.3, ln[1] + 0.3)
+            if sim(t1, ln[2]) >= 0.7:
+                break                      # really said here, and then said again
+            w2 = w2[:n]
+            ln[0], ln[1] = max(ln[0], w2[0][1] - CUT_LEAD_S), w2[-1][2]
+            moved += 1
+        if i % 40 == 0:
+            say(stage="checking where lines fall", pct=44, note=f"{i + 1} of {len(out)} lines, {moved} moved")
+    out.sort(key=lambda x: x[0])
+    return asked, moved
 
 
 def speech(src, wlang, model_dir, ffmpeg, aidx=0):
@@ -367,13 +535,14 @@ def speech(src, wlang, model_dir, ffmpeg, aidx=0):
     say(stage="reading the audio", pct=2)
     # WHICH AUDIO TRACK - the first unless told. Dub subtitles name the
     # English one, which on a JA+EN release is usually the second.
-    raw = subprocess.run([ffmpeg, "-v", "error", "-i", src, "-map", f"0:a:{int(aidx)}", "-ac", "1",
-                          "-ar", "16000", "-f", "f32le", "-"], capture_output=True).stdout
-    audio = np.frombuffer(raw, np.float32)
+    audio = read_audio(src, aidx, ffmpeg)
     if not len(audio):
         return []
     chunks = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=250,
-                                                     speech_pad_ms=60, threshold=0.5))
+                                                     speech_pad_ms=60, threshold=0.5,
+                                                     # Whisper hears 30 s at a time: a longer stretch
+                                                     # lost everything after that (2026-12-16)
+                                                     max_speech_duration_s=25.0))
     utt = []
     for c in chunks:
         s, e = c["start"] / 16000, c["end"] / 16000
@@ -397,10 +566,11 @@ def speech(src, wlang, model_dir, ffmpeg, aidx=0):
                     and getattr(x, "compression_ratio", 1) < 2.4 and len(t) > 3)
         return x.no_speech_prob <= 0.85 and x.avg_logprob >= -1.3 and getattr(x, "compression_ratio", 1) < 2.6
 
-    out = listen_stretches(m, audio, utt, wlang, task, good)
+    st = {}
+    out = listen_stretches(m, audio, utt, wlang, task, good, st)
     # THE HOLES, AGAIN - see HOLE_MIN_S.
     dur = len(audio) / 16000
-    spans = sorted((s, e) for s, e, _t in out)
+    spans = sorted(st.get("spans") or [(s, e) for s, e, _t in out])
     holes, last = [], 0.0
     for s, e in spans:
         if s - last >= HOLE_MIN_S:
@@ -415,18 +585,21 @@ def speech(src, wlang, model_dir, ffmpeg, aidx=0):
         segs, _ = m.transcribe(audio[int(ws * 16000):int(we * 16000)], language=wlang, task=task, beam_size=5,
                                condition_on_previous_text=False, vad_filter=True,
                                vad_parameters=dict(threshold=0.2, min_silence_duration_ms=300, speech_pad_ms=120),
-                               initial_prompt=_names_prompt())
+                               word_timestamps=True, initial_prompt=_names_prompt())
         prev = ""
         for x in segs:
             t = x.text.strip()
             if not good(x, strict=True) or sim(t, prev) > 0.85 or _leak(t):
                 continue
-            out.append([ws + x.start, min(we, ws + x.end), t])
+            out += _cut(_seg_words([x], ws)) or [[ws + x.start, min(we, ws + x.end), t]]
             prev = t
             found += 1
         if j % 10 == 0:
             say(stage="listening again in the gaps", pct=38 + 7 * (j + 1) / max(1, len(wins)),
                 note=f"{j + 1} of {len(wins)} windows, {found} lines found")
+    if task == "transcribe":
+        asked, moved = settle(m, audio, out, utt, wlang, good)
+        print(f"settle: {asked} asked, {moved} moved", file=sys.stderr, flush=True)
     out.sort(key=lambda x: x[0])
     say(stage="listening done", pct=45, note=f"{len(out)} lines, {found} of them from the gaps")
     del m

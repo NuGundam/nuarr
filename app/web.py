@@ -11917,10 +11917,13 @@ async def api_submake_restyle(group: str = ""):
 
 
 @app.post("/api/submake")
-async def api_submake_add(file_id: str, overwrite: int = 0):
-    """Queue English subtitles for these files (comma-separated ids)."""
+async def api_submake_add(file_id: str, overwrite: int = 0, quiet: int = 0):
+    """Queue English subtitles for these files (comma-separated ids).
+    quiet=1: a big batch - under the normal work, no phone alert per file."""
     from . import submake
     ids = [int(x) for x in str(file_id).split(",") if x.strip().isdigit()]
+    if quiet:
+        return submake.enqueue(ids, overwrite=bool(overwrite), by="remake (library)", priority=55)
     return submake.enqueue(ids, overwrite=bool(overwrite))
 
 
