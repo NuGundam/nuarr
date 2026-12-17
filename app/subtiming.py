@@ -44,7 +44,7 @@ import threading
 import time
 
 from . import joblog
-from .config import NO_WINDOW, hidden_si
+from .config import DATA_DIR, NO_WINDOW, hidden_si
 from .db import cursor, kv_get, kv_set
 
 KV_MODE = "subtiming.mode"          # off | advise | auto
@@ -608,6 +608,25 @@ def _retime_text(txt: str, ass: bool, pieces: list, drops: list) -> tuple[str, i
     return "".join(out), moved, dropped
 
 
+def _av_len(path: str) -> float:
+    """Where the picture and the sound end - not the container's length, which
+    a subtitle running past the end makes longer (Halo S01E06: 3 minutes)."""
+    from .subembed import _plain
+    from .jobs import _ffprobe_exe
+    d = json.loads(_plain([_ffprobe_exe(), "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path], 180)[1] or "{}")
+    best = 0.0
+    for s in d.get("streams") or []:
+        if s.get("codec_type") not in ("video", "audio"):
+            continue
+        tg = next((v for k, v in (s.get("tags") or {}).items() if k.upper().startswith("DURATION")), "")
+        try:
+            h, m, x = tg.split(":")
+            best = max(best, int(h) * 3600 + int(m) * 60 + float(x))
+        except ValueError:
+            best = max(best, float(s.get("duration") or 0))
+    return best or float((d.get("format") or {}).get("duration") or 0)
+
+
 def fix_piecewise(file_id: int, path: str, tracks: list) -> dict:
     """Rewrite each named track's cue times with its piecewise map (a plain
     offset/rate is a one-piece map), remux the file with the retimed tracks
@@ -653,6 +672,8 @@ def fix_piecewise(file_id: int, path: str, tracks: list) -> dict:
                 if r[0] != 0 or not os.path.exists(raw):
                     return {"ok": False, "why": f"could not read track {t['ord'] + 1} out: {(r[2] or '').strip()[:200]}"}
                 txt = io.open(raw, encoding="utf-8", errors="replace").read()
+                if t.get("was_key") and cue_key(txt) != t["was_key"]:
+                    return {"ok": False, "why": f"track {t['ord'] + 1} no longer holds the same lines"}
                 pieces = t.get("pieces") or [{"to": None, "k": float(t.get("rate", 1.0)), "d": float(t.get("offset", 0.0))}]
                 if t.get("text") is not None:
                     # rewritten line by line onto its words already - see _retime
@@ -692,7 +713,16 @@ def fix_piecewise(file_id: int, path: str, tracks: list) -> dict:
             # 3. EXIT 0 IS NOT PROOF: measure the rebuilt file the same way
             st.update(stage="checking the result", pct=82)
             by_words = any(t.get("text") is not None for t in tracks)
-            if by_words:
+            if all(t.get("judged") for t in tracks):
+                # A second speech model has judged the times already; what is
+                # left to prove is the container: same tracks, same length.
+                now_ = _mkv_tracks(tmp)
+                same = [(a["type"], a.get("lang"), a.get("name"), a.get("codec")) for a in now_] == \
+                       [(a["type"], a.get("lang"), a.get("name"), a.get("codec")) for a in live]
+                was_s, now_s = _av_len(path), _av_len(tmp)
+                chk = {"ok": same and was_s > 0 and abs(was_s - now_s) < 1.0, "tracks": [{"ord": t["ord"], "verdict": "ok"} for t in tracks],
+                       "why": f"the rebuilt file is not the same (tracks {'match' if same else 'differ'}, {was_s:.1f} s -> {now_s:.1f} s)"}
+            elif by_words:
                 # A LINE-BY-LINE REWRITE IS JUDGED BY THE WORDS. The pattern
                 # match is what could not read this track in the first place.
                 chk = _measure(tmp, ",".join(str(t["ord"]) for t in tracks), words_always=True)
@@ -739,6 +769,66 @@ def fix_piecewise(file_id: int, path: str, tracks: list) -> dict:
 
 
 # ----------------------------------------------------------------- one file --
+# ------------------------------------------------ times worked out elsewhere --
+# A LIBRARY PASS HEARS THE WHOLE FILE (2026-12-17). The files this system left
+# alone were gone over by a script that writes down everything said, finds each
+# line by its words anywhere in the file, and scores the result with a SECOND
+# speech model. What that model called clearly better waits here as
+# <file id>.json: {"duration", "note", "tracks": [{"ord","text","was","moved"}]}.
+# The words are the track's own; only the times differ.
+READY_DIR = os.path.join(str(DATA_DIR), "subtiming-ready")
+
+
+def cue_key(txt: str) -> str:
+    """What a subtitle file says, without when: to know it is still the same one."""
+    import hashlib
+    import re
+    body = re.sub(r"(?m)^((?:Dialogue|Comment):[^,]*),[^,]*,[^,]*,", r"\1,", txt.replace("\r", ""))
+    body = re.sub(r"(?m)^\d+:\d+:\d+[,.]\d+\s*-->.*$", "-->", body)
+    return hashlib.sha1("\n".join(x.strip() for x in body.split("\n") if x.strip()).encode("utf-8")).hexdigest()
+
+
+def _ready(fid: int) -> str:
+    f = os.path.join(READY_DIR, f"{int(fid)}.json")
+    return f if os.path.exists(f) else ""
+
+
+def _fix_ready(fid: int, path: str, f: str) -> tuple:
+    """Put the waiting times into the file. -> (verdict, action, note, mtime)"""
+    d = json.loads(io.open(f, encoding="utf-8").read())
+    got = fix_piecewise(fid, path, [{"ord": int(t["ord"]), "text": t["text"], "was_key": cue_key(t["was"]),
+                                     "moved_n": int(t.get("moved") or 0), "judged": True} for t in d["tracks"]])
+    to = os.path.join(READY_DIR, "done" if got.get("ok") else "refused")
+    os.makedirs(to, exist_ok=True)
+    os.replace(f, os.path.join(to, os.path.basename(f)))      # the old times stay in it ("was")
+    if not got.get("ok"):
+        joblog.log(f"subtitle timing: {_label(path)} - prepared times not used: {got.get('why')}", "warn")
+        return "messy", "fix failed", got.get("why") or "", 0.0
+    joblog.log(f"subtitle timing: fixed {len(d['tracks'])} track(s) in {_label(path)} - {d.get('note')}", "ok")
+    try:
+        from . import plexqueue
+        plexqueue.enqueue(int(fid), path, why=plexqueue.SUBS_REPLACED)
+    except Exception:                                            # noqa: BLE001
+        pass
+    return "piecewise", f"fixed {len(d['tracks'])} track(s)", d.get("note") or "", float(got["mtime"])
+
+
+def feed_ready() -> int:
+    """Queue the files whose new times are waiting."""
+    from . import jobs as _jobs
+    if not os.path.isdir(READY_DIR) or mode() != "auto" or paused():
+        return 0
+    ids = [int(x[:-5]) for x in os.listdir(READY_DIR) if x.endswith(".json") and x[:-5].isdigit()][:40]
+    rows = []
+    with cursor() as cur:
+        for i in ids:
+            r = cur.execute("SELECT id, path FROM files WHERE id=? AND state NOT IN ('deleted','duplicate')", (i,)).fetchone()
+            if r:
+                rows.append({"file_id": i, "path": r["path"],
+                             "plan_json": json.dumps({"act": True, "summary": "new subtitle times, worked out line by line"})})
+    return int(_jobs.enqueue_many(rows, "subtiming", priority=40, source="subtiming").get("made") or 0) if rows else 0
+
+
 def check_one(row: dict, act: bool | None = None, w=None) -> dict:
     """Measure one file, fix what can be fixed (auto), record it.
     w: the queue Worker whose card follows; without one the check takes a
@@ -781,10 +871,14 @@ def check_one(row: dict, act: bool | None = None, w=None) -> dict:
             joblog.log(f"subtitle timing: {_label(path)} - not on disk, left for the next scan", "info")
             STATE.update(last_run=time.time(), last_result=f"{_label(path)}: not on disk - left for the next scan")
             return {"file_id": fid, "verdict": "skipped", "action": "not on disk", "note": "", "secs": 0}
-        res = _measure(path)
+        ready = _ready(fid) if act else ""
+        res = {"ok": True} if ready else _measure(path)
         tracks = res.get("tracks") or []
         verdict, action, note = "", "", ""
-        if not res.get("ok"):
+        if ready:
+            verdict, action, note, _m = _fix_ready(fid, path, ready)
+            row["mtime"] = _m or row.get("mtime")
+        elif not res.get("ok"):
             verdict, action, note = "failed", "not measured", res.get("why") or ""
         else:
             kinds = [t.get("verdict") for t in tracks]
@@ -1056,6 +1150,7 @@ async def watch() -> None:
         try:
             # THE QUEUE DOES THE WORK NOW: this tick only tops it up at the
             # hourly pace; the pool's knob says how many run side by side.
+            await asyncio.to_thread(feed_ready)
             await asyncio.to_thread(feed)
         except Exception as e:                                   # noqa: BLE001
             joblog.log(f"subtitle timing: {type(e).__name__}: {e}", "error")
