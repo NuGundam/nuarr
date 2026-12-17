@@ -22,7 +22,10 @@ from .db import cursor, kv_get, kv_set
 KV = "submake.redo"
 BY = "remake (library)"
 AHEAD = 3                 # jobs of this list in the queue at once
-PRIORITY = 100            # behind new files' own makes (20 and 80)
+# EQUAL TO the old files that have no English subtitles at all (80), behind
+# files that landed today (20). At 100 it never got a turn: that backlog is
+# 1,200 files and tops itself up (none of 951 made in five hours, 2026-12-16).
+PRIORITY = 80
 TRIES = 3
 
 
@@ -92,9 +95,17 @@ def _why_not(fid: int, since: float) -> str:
     return "" if submake.TRACK_NAME in names else "no longer has nuarr's track"
 
 
+def _keep_place() -> None:
+    """A deferred job drops 5 places each time; these take their place back."""
+    with cursor() as cur:
+        cur.execute("UPDATE jobs SET priority=? WHERE kind='submake' AND state='queued' AND priority>? "
+                    "AND plan_json LIKE ?", (PRIORITY, PRIORITY, f'%"{BY}"%'))
+
+
 def step() -> None:
     """One pass: count what finished, then top the queue up."""
     from . import submake
+    _keep_place()
     d = _load()
     if not d["todo"] and not d["out"]:
         return
