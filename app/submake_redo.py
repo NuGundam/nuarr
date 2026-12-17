@@ -25,7 +25,11 @@ from .db import cursor, kv_get, kv_set
 
 KV = "submake.redo"
 BY = "retime (library)"
-AHEAD = 3                 # jobs of this list in the queue at once
+# ENOUGH TO HAVE ONE ON EVERY DISK. The queue picks the least loaded disk
+# before it looks at priority. With three ahead, all from one folder on a disk
+# four encodes were reading, 15 files went through in 75 minutes (2026-12-17).
+AHEAD = 16                # jobs of this list in the queue at once
+PER_DISK = 2              # and of those, on one disk
 # AHEAD OF the old files that have no English subtitles at all (80), behind
 # files that landed today (20). New times or real subtitles take a minute or
 # two a file; a make takes five to twenty, and that backlog tops itself up
@@ -103,6 +107,24 @@ def _why_not(fid: int, since: float) -> str:
     return "" if submake.TRACK_NAME in names else "no longer has nuarr's track"
 
 
+def _disks(ids: list) -> dict:
+    out: dict = {}
+    with cursor() as cur:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in cur.execute(f"SELECT id, pool_disk FROM files WHERE id IN ({','.join('?' * len(part))})", part):
+                out[int(r["id"])] = r["pool_disk"] or ""
+    return out
+
+
+def _next(todo: list, out: list, disks: dict) -> int | None:
+    """Place in `todo` of the first file whose disk has room, the list's order kept."""
+    on: dict = {}
+    for f in out:
+        on[disks.get(int(f), "")] = on.get(disks.get(int(f), ""), 0) + 1
+    return next((i for i, f in enumerate(todo) if on.get(disks.get(int(f), ""), 0) < PER_DISK), None)
+
+
 def _keep_place() -> None:
     """A deferred job drops 5 places each time; these take their place back."""
     with cursor() as cur:
@@ -135,9 +157,13 @@ def step() -> None:
         else:
             d["todo"].append(fid)
     looked = 0
-    while d["todo"] and len(d["out"]) < AHEAD and looked < 12 and not submake.paused():
+    disks = _disks([int(x) for x in d["todo"]] + [int(x) for x in d["out"]])
+    while d["todo"] and len(d["out"]) < AHEAD and looked < 24 and not submake.paused():
         looked += 1
-        fid = d["todo"].pop(0)
+        at = _next(d["todo"], list(d["out"]), disks)
+        if at is None:
+            break
+        fid = d["todo"].pop(at)
         if _live(fid):
             d["todo"].append(fid)
             continue
@@ -167,4 +193,4 @@ async def watch() -> None:
             await asyncio.to_thread(step)
         except Exception as e:                                   # noqa: BLE001
             joblog.log(f"subtitle remakes: {type(e).__name__}: {e}", "warn")
-        await asyncio.sleep(60)
+        await asyncio.sleep(20)
