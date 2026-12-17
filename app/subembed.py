@@ -1332,6 +1332,8 @@ def _embed_tail(file_id, path, takes, drops, cmd, tmp, report, work=None,
         _data = json.loads(_r[1] or "{}")
         if _data.get("streams"):
             _jobs.cache_probe(int(file_id), _data)
+            from . import plexqueue
+            plexqueue.enqueue(int(file_id), path, why=plexqueue.SUBS_REPLACED)
         else:
             raise ValueError("ffprobe said nothing about the rebuilt file")
     except Exception:                                            # noqa: BLE001

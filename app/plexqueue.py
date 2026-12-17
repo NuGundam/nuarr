@@ -138,6 +138,12 @@ def _renaming() -> set:
         return set()
 
 
+# One text track swapped for another has the same shape (index, codec, flags),
+# so the comparison below calls it right while Plex shows the old track's name.
+# These are always re-read once.
+SUBS_REPLACED = "the subtitles in this file were replaced"
+
+
 def _attempt(row: dict) -> tuple[bool, str, str]:
     r"""One row. Returns (delivered, headline, what was actually seen).
 
@@ -196,6 +202,10 @@ def _attempt(row: dict) -> tuple[bool, str, str]:
         return False, "Plex would not describe this item", f"item {rk}"
     got = plexnotify.plex_sig(part)
     if not plexnotify.sig_differs(got, want):
+        if row.get("why") == SUBS_REPLACED:
+            if not plexnotify.analyze(rk):
+                return False, "Plex would not accept an analyze right now", "the subtitles were replaced"
+            return True, "Plex was told to re-read the replaced subtitles", plexnotify.describe(want)
         return (True, "Plex already had it right",
                 plexnotify.describe(want))
 

@@ -653,9 +653,11 @@ def put_real(file_id: int) -> dict:
         return {"ok": False, "busy": True, "why": why_room}
     tmp = fileops.cache_temp(".mkv", "realsubs")
     cmd = [subembed._mkvmerge(), "-o", tmp, "--subtitle-tracks", "!" + str(own[0]["id"]), path]
-    for n, t in enumerate(tracks):
+    # none switches itself on: the file rules would take that off again, in a
+    # second rewrite of the whole file (Goblet of Fire, 2026-12-16)
+    for t in tracks:
         cmd += ["--language", "0:eng", "--track-name", "0:" + t["name"],
-                "--default-track-flag", "0:" + ("yes" if n == 0 else "no"),
+                "--default-track-flag", "0:no",
                 "--hearing-impaired-flag", "0:" + ("yes" if t.get("sdh") else "no"),
                 "--sub-charset", "0:UTF-8", t["file"]]
     try:
@@ -689,6 +691,10 @@ def put_real(file_id: int) -> dict:
         data = json.loads(pr.stdout or "{}")
         if data.get("streams"):
             _jobs.cache_probe(int(file_id), data)
+        # PLEX HAS TO BE TOLD. It went on listing "English (nuarr)" after the
+        # swap: the catch-up only looks at files it is handed.
+        from . import plexqueue
+        plexqueue.enqueue(int(file_id), path, why=plexqueue.SUBS_REPLACED)
         # nuarr has no made track here any more: nothing to learn edits from
         with cursor() as cur:
             cur.execute("DELETE FROM learn_orig WHERE file_id=? AND tool='submake'", (int(file_id),))
@@ -1587,6 +1593,8 @@ def restyle_one(file_id: int, style: str = "", srt_text: str = "", add: bool = F
         data = json.loads(pr.stdout or "{}")
         if data.get("streams"):
             _jobs.cache_probe(int(file_id), data)
+            from . import plexqueue
+            plexqueue.enqueue(int(file_id), path, why=plexqueue.SUBS_REPLACED)
     except Exception:                                            # noqa: BLE001
         pass
     if was == "none":
