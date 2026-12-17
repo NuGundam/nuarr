@@ -538,6 +538,22 @@ RT_JOIN_S, RT_WIN_S, RT_PAD_S = 0.35, 28.0, 0.4
 RT_LATE_S = 0.25          # aligned starts came 0.28-0.39 s before the official ones
 
 
+def verbatim(text, parts):
+    """`text` cut where `parts` cut it. Whisper's own pieces put a space before
+    some punctuation ("fail .", "self -esteem"); the text is copied, not spelled."""
+    out, at, i, seen, want = [], 0, 0, 0, 0
+    for n, p in enumerate(parts):
+        want += len(re.sub(r"\W", "", p))
+        while i < len(text) and (seen < want or not text[i].isspace()):   # whole words, their punctuation too
+            seen += bool(re.match(r"\w", text[i]))
+            i += 1
+        if n == len(parts) - 1:
+            i = len(text)
+        out.append(text[at:i].strip())
+        at = i
+    return out if all(out) else None
+
+
 def retime(src, srt_in, wlang, model_dir, ffmpeg, aidx=0):
     """[[start, end, body]] of srt_in with new times; on-screen text is not moved."""
     import numpy as np
@@ -605,7 +621,11 @@ def retime(src, srt_in, wlang, model_dir, ffmpeg, aidx=0):
                 out.append([lines[0][0], lines[0][1], c[2]])       # its own line breaks and italics
             else:
                 it = c[2].startswith("<i>") and c[2].rstrip().endswith("</i>")
-                out += [[s, e, f"<i>{t}</i>" if it else t] for s, e, t in lines]
+                own = verbatim(c[3], [x[2] for x in lines])
+                if own is None:                          # cut inside a word: one line, whole
+                    out.append([lines[0][0], lines[-1][1], c[2]])
+                else:
+                    out += [[s, e, f"<i>{t}</i>" if it else t] for (s, e, _t), t in zip(lines, own)]
     del m
     gc.collect()
     out.sort(key=lambda x: x[0])

@@ -753,6 +753,14 @@ async def _retime(file_id: int, by: str) -> dict:
     os.makedirs(keep, exist_ok=True)
     src = os.path.join(keep, f"{file_id}.srt")
     if os.path.exists(src):
+        # the first copy is the original: with the same words, start from that
+        try:
+            with open(src, encoding="utf-8") as f:
+                first = f.read()
+            if _words(first) == _words(was):
+                was = first
+        except OSError:
+            pass
         src = os.path.join(keep, f"{file_id}.{int(t0)}.srt")
     with open(src, "w", encoding="utf-8") as f:
         f.write(was)
