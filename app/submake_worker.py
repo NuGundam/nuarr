@@ -528,6 +528,95 @@ def settle(m, audio, out, utt, wlang, good):
     return asked, moved
 
 
+# ---------------------------------------------------------------- retime --
+# THE SAME WORDS AT THE RIGHT MOMENT (2026-12-16). Tracks made before the word
+# times came in carry lines that stand early; making them again also changed
+# what they say. Here the words already in the file are given to Whisper and
+# only asked WHEN (forced alignment). Measured on three films against their
+# official subtitles: over 3 s early after a quiet spell 12-22 % -> 3-4 %.
+RT_JOIN_S, RT_WIN_S, RT_PAD_S = 0.35, 28.0, 0.4
+RT_LATE_S = 0.25          # aligned starts came 0.28-0.39 s before the official ones
+
+
+def retime(src, srt_in, wlang, model_dir, ffmpeg, aidx=0):
+    """[[start, end, body]] of srt_in with new times; on-screen text is not moved."""
+    import numpy as np
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import pad_or_trim
+    from faster_whisper.tokenizer import Tokenizer
+    from app import substyle
+
+    def secs(t):
+        h, mi, s = t.replace(",", ".").split(":")
+        return int(h) * 3600 + int(mi) * 60 + float(s)
+
+    ev = [[secs(a), secs(z), b] for a, z, b in
+          substyle.srt_cues(open(srt_in, encoding="utf-8-sig", errors="replace").read())]
+    plain = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>|\{[^}]*\}", "", b)).strip() for _s, _e, b in ev]
+    fixed = [x for x, p in zip(ev, plain) if "\\an8" in x[2] or not re.search(r"\w", p)]
+    cues = sorted(([s, e, b, p] for (s, e, b), p in zip(ev, plain)
+                   if "\\an8" not in b and re.search(r"\w", p)), key=lambda x: x[0])
+    if not cues:
+        return ev
+    say(stage="reading the audio", pct=3)
+    audio = read_audio(src, aidx, ffmpeg)
+    if not len(audio):
+        raise RuntimeError("the audio could not be read")
+    say(stage=f"loading Whisper {WHISPER_MODEL}", pct=12)
+    m = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16", download_root=model_dir)
+    tk = Tokenizer(m.hf_tokenizer, m.model.is_multilingual,
+                   task="transcribe" if wlang == "en" else "translate", language=wlang)
+    groups = []
+    for c in cues:
+        g = groups[-1] if groups else None
+        if g and c[0] - g[-1][1] < RT_JOIN_S and c[1] - g[0][0] <= RT_WIN_S:
+            g.append(c)
+        else:
+            groups.append([c])
+    total, out = len(audio) / 16000, []
+    for n, g in enumerate(groups):
+        if n % 20 == 0:
+            say(stage="finding when each line is said", pct=15 + 78 * n / len(groups), note=f"{n} of {len(groups)}")
+        a = max(0.0, g[0][0] - RT_PAD_S)
+        b = min(total, g[-1][1] + RT_PAD_S, a + 30.0)
+        ws = []
+        if b - a >= 0.3:
+            f = m.feature_extractor(audio[int(a * 16000):int(b * 16000)])
+            nf = min(f.shape[-1] - 1, 3000)
+            ws = m.find_alignment(tk, [tk.encode(" " + " ".join(c[3] for c in g))],
+                                  m.encode(pad_or_trim(f[:, :nf])), nf)[0]
+        ends, at = [], 1
+        for c in g:
+            at += len(c[3]) + 1
+            ends.append(at)
+        per, pos = [[] for _ in g], 0
+        for w in ws:
+            k = next((j for j, e in enumerate(ends) if pos + len(w["word"]) - 1 < e), len(g) - 1)
+            s, e = a + float(w["start"]), a + float(w["end"])
+            if e - s > 0.6 + 0.03 * len(w["word"]):
+                s = e - 0.5
+            per[k].append((w["word"], s + RT_LATE_S, e + RT_LATE_S))
+            pos += len(w["word"])
+        for c, words in zip(g, per):
+            lines = _cut(words)
+            if not lines or re.sub(r"\W", "", "".join(x[2] for x in lines)) != re.sub(r"\W", "", c[3]):
+                out.append([c[0], c[1], c[2]])          # not found, or not the same words: as it was
+            elif len(lines) == 1:
+                out.append([lines[0][0], lines[0][1], c[2]])       # its own line breaks and italics
+            else:
+                it = c[2].startswith("<i>") and c[2].rstrip().endswith("</i>")
+                out += [[s, e, f"<i>{t}</i>" if it else t] for s, e, t in lines]
+    del m
+    gc.collect()
+    out.sort(key=lambda x: x[0])
+    for i, x in enumerate(out):
+        x[1] = max(x[1] + 0.3, x[0] + min(8.0, 1.2 + 0.065 * len(x[2])))
+        if i:
+            p = out[i - 1]
+            p[1] = max(min(p[1], x[0] - 0.05), p[0] + 0.8)
+    return sorted(out + fixed, key=lambda x: x[0])
+
+
 def speech(src, wlang, model_dir, ffmpeg, aidx=0):
     import numpy as np
     from faster_whisper import WhisperModel
@@ -947,6 +1036,7 @@ def main():
     ap.add_argument("--audio", type=int, default=0, help="audio track ordinal (0:a:N) to listen to")
     ap.add_argument("--signs", default="", help="stream:N - the file's own English signs/songs track")
     ap.add_argument("--retranslate", default="", help="json {groups:[{name, lines}]} - translate these lines only")
+    ap.add_argument("--retime", default="", help="srt file: the same words, new times")
     ap.add_argument("--verify", default="", help="json file: {windows:[{t,len,a}]} - what is said there, in English")
     a = ap.parse_args()
     if a.learn:
@@ -976,6 +1066,17 @@ def main():
             spec = json.load(open(a.verify, encoding="utf-8"))
             wl = lang_plan(a.lang)["whisper"] if a.lang and a.lang != "und" else ""
             verify(a.src, spec.get("windows") or [], wl, os.path.join(a.data, "whisper"), a.ffmpeg)
+        except Exception as e:                                   # noqa: BLE001
+            say(error=f"{type(e).__name__}: {e}"[:300])
+        return
+    if a.retime:
+        try:
+            ev = retime(a.src, a.retime, lang_plan(a.lang)["whisper"], os.path.join(a.data, "whisper"),
+                        a.ffmpeg, a.audio)
+            with open(a.out, "w", encoding="utf-8") as f:
+                for i, (s, e, t) in enumerate(ev, 1):
+                    f.write(f"{i}\n{ts(s)} --> {ts(e)}\n{t}\n\n")
+            say(done=True, cues=len(ev))
         except Exception as e:                                   # noqa: BLE001
             say(error=f"{type(e).__name__}: {e}"[:300])
         return

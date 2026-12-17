@@ -1,4 +1,8 @@
-r"""Remake many of nuarr's own subtitle tracks, a few at a time.
+r"""Give many of nuarr's own subtitle tracks new times, a few at a time.
+
+THE WORDS STAY. The first version made the tracks again from the audio, which
+also changed what they said (Goblet of Fire, 2026-12-16); submake._retime only
+moves the lines.
 
 THE QUEUE TAKES ONE JOB PER FILE, so a thousand remakes queued at once would
 keep those thousand files out of their encodes, checks and fixes for weeks.
@@ -20,12 +24,13 @@ from . import joblog
 from .db import cursor, kv_get, kv_set
 
 KV = "submake.redo"
-BY = "remake (library)"
+BY = "retime (library)"
 AHEAD = 3                 # jobs of this list in the queue at once
-# EQUAL TO the old files that have no English subtitles at all (80), behind
-# files that landed today (20). At 100 it never got a turn: that backlog is
-# 1,200 files and tops itself up (none of 951 made in five hours, 2026-12-16).
-PRIORITY = 80
+# AHEAD OF the old files that have no English subtitles at all (80), behind
+# files that landed today (20). New times or real subtitles take a minute or
+# two a file; a make takes five to twenty, and that backlog tops itself up
+# (at 100 none of 951 was reached in five hours, 2026-12-16).
+PRIORITY = 70
 TRIES = 3
 
 
@@ -59,7 +64,10 @@ def add(ids: list, since: float) -> dict:
 def clear() -> dict:
     d = _load()
     n = len(d["todo"])
-    d["todo"] = []
+    for fid in d["out"]:
+        from . import submake
+        submake.cancel(int(fid))
+    d = {}
     _save(d)
     return {"ok": True, "removed": n}
 
@@ -89,7 +97,7 @@ def _why_not(fid: int, since: float) -> str:
     if not r or not os.path.exists(r["path"]):
         return "no longer in the library"
     if _made_at(fid) > since:
-        return "already made again"
+        return "already done"
     names = [(t.get("properties") or {}).get("track_name") for t in submake._mkvj(r["path"]).get("tracks", [])
              if t.get("type") == "subtitles"]
     return "" if submake.TRACK_NAME in names else "no longer has nuarr's track"
@@ -114,7 +122,11 @@ def step() -> None:
         if _live(fid):
             continue
         del d["out"][k]
-        if _made_at(fid) > d["since"]:
+        try:
+            ready = bool(_why_not(fid, float(d["since"])))       # new times, or real subtitles now
+        except Exception:                                        # noqa: BLE001
+            ready = _made_at(fid) > d["since"]
+        if ready:
             d["done"] += 1
             continue
         d["tries"][k] = int(d["tries"].get(k, 0)) + 1
@@ -137,7 +149,7 @@ def step() -> None:
         if why:
             d["dropped"][str(fid)] = why
             continue
-        got = submake.enqueue([fid], overwrite=True, by=BY, priority=PRIORITY)
+        got = submake.enqueue([fid], overwrite=True, by=BY, priority=PRIORITY, retime=True)
         if got.get("added"):
             d["out"][str(fid)] = time.time()
         else:

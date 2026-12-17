@@ -417,7 +417,7 @@ def _lang_of(r: dict) -> str:
 
 
 def enqueue(file_ids: list, overwrite: bool = False, by: str = "you",
-            priority: int | None = None, dub: bool = False) -> dict:
+            priority: int | None = None, dub: bool = False, retime: bool = False) -> dict:
     q = _queue()
     have = {int(x["file_id"]) for x in q}
     added, skipped = 0, []
@@ -431,7 +431,7 @@ def enqueue(file_ids: list, overwrite: bool = False, by: str = "you",
             skipped.append(f"{display_label(r['title'], r['season'], r['episode'], r['path'])}: "
                            "already has an English subtitle beside it"); continue
         q.append({"file_id": fid, "overwrite": bool(overwrite), "at": time.time(), "by": by,
-                  "dub": bool(dub),
+                  "dub": bool(dub), "retime": bool(retime),
                   "path": r["path"], "name": display_label(r["title"], r["season"], r["episode"], r["path"])})
         have.add(fid)
         added += 1
@@ -440,7 +440,8 @@ def enqueue(file_ids: list, overwrite: bool = False, by: str = "you",
         from . import jobs as _jobs
         rows = [{"file_id": x["file_id"], "path": x["path"], "name": x["name"],
                  "plan_json": json.dumps({"overwrite": bool(x["overwrite"]), "by": x["by"],
-                                          "dub": bool(x.get("dub"))})} for x in new]
+                                          "dub": bool(x.get("dub")),
+                                          **({"retime": True} if x.get("retime") else {})})} for x in new]
         # A PERSON'S CLICK IS NOT HELD by precedence; the Raws check's
         # automatic make waits until the file's checks and its encode are done.
         # A FILE THAT LANDED TODAY GOES FIRST - the fresh band the rest of
@@ -576,7 +577,240 @@ def _st(**kw) -> None:
             pass
 
 
-async def make_job(w, file_id: int, overwrite: bool, by: str = "you", dub: bool = False) -> dict:
+def _words(srt_text: str) -> list:
+    from . import substyle
+    return sorted(__import__("re").findall(
+        r"\w+", " ".join(__import__("re").sub(r"<[^>]+>|\{[^}]*\}", "", b)
+                         for _a, _z, b in substyle.srt_cues(srt_text)).lower()))
+
+
+def _own_track_text(path: str) -> tuple:
+    """(srt text, style) of nuarr's own track inside the file, or ('', '')."""
+    from .jobs import _ffmpeg_exe
+    from .config import quiet_run
+    from . import substyle
+    subs = [t for t in _mkvj(path).get("tracks", []) if t.get("type") == "subtitles"]
+    k = next((i for i, t in enumerate(subs)
+              if (t.get("properties") or {}).get("track_name") == TRACK_NAME), None)
+    if k is None:
+        return "", ""
+    srt = "SubRip" in (subs[k].get("codec") or "")
+    raw = quiet_run([_ffmpeg_exe(), "-v", "error", "-i", path, "-map", f"0:s:{k}", "-f", "srt" if srt else "ass", "-"],
+                    capture_output=True, timeout=_read_time(path)).stdout.decode("utf-8", "replace")
+    if srt:
+        return raw, "plain"
+    m = __import__("re").search(r"; nuarr style: (\w+)", raw[:3000])
+    return substyle.ass_to_srt(raw), (m.group(1) if m else "")
+
+
+REAL_DIR = os.path.join(str(DATA_DIR), "real-subs-from-bin", "prepared")
+
+
+def real_waiting(file_id: int) -> list:
+    """Release subtitles lined up for this file: [{file, name, sdh, forced}]."""
+    d = os.path.join(REAL_DIR, str(int(file_id)))
+    try:
+        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
+            return [dict(x, file=os.path.join(d, x["file"])) for x in json.load(f)["tracks"]]
+    except Exception:                                            # noqa: BLE001
+        return []
+
+
+def put_real(file_id: int) -> dict:
+    """REAL SUBTITLES IN PLACE OF NUARR'S OWN (2026-12-16). An upgrade to a
+    release without English subtitles had thrown away a copy that had them;
+    they came back from the recycle bin, moved to this file's clock. nuarr's
+    track is kept in subs-before-retime and leaves the file in the same pass."""
+    from . import fileops, subembed
+    from .config import quiet_run
+    r = _row(file_id)
+    tracks = real_waiting(file_id)
+    if not r or not os.path.exists(r["path"]) or not tracks:
+        return {"ok": False, "why": "nothing to put in"}
+    path = r["path"]
+    if not path.lower().endswith(".mkv"):
+        return {"ok": False, "why": "not .mkv"}
+    if fileops.is_locked(path):
+        return {"ok": False, "busy": True, "why": "the file is in use"}
+    j = _mkvj(path)
+    kinds = lambda d, ty: [t for t in d.get("tracks", []) if t.get("type") == ty]
+    own = [t for t in kinds(j, "subtitles") if (t.get("properties") or {}).get("track_name") == TRACK_NAME]
+    if len(own) != 1:
+        return {"ok": False, "why": "nuarr's own track is not in the file any more"}
+    dur = float((j.get("container") or {}).get("properties", {}).get("duration") or 0) / 1e9
+    with open(os.path.join(os.path.dirname(tracks[0]["file"]), "meta.json"), encoding="utf-8") as f:
+        want = float(json.load(f).get("duration") or 0)
+    if want and abs(want - dur) > 0.5:
+        return {"ok": False, "why": "the file was replaced since its subtitles were lined up"}
+    was, _style = _own_track_text(path)
+    if was:
+        keep = os.path.join(str(DATA_DIR), "subs-before-retime")
+        os.makedirs(keep, exist_ok=True)
+        with open(os.path.join(keep, f"{file_id}.srt"), "w", encoding="utf-8") as f:
+            f.write(was)
+    ok_room, why_room = fileops.cache_room(os.path.getsize(path))
+    if not ok_room:
+        return {"ok": False, "busy": True, "why": why_room}
+    tmp = fileops.cache_temp(".mkv", "realsubs")
+    cmd = [subembed._mkvmerge(), "-o", tmp, "--subtitle-tracks", "!" + str(own[0]["id"]), path]
+    for n, t in enumerate(tracks):
+        cmd += ["--language", "0:eng", "--track-name", "0:" + t["name"],
+                "--default-track-flag", "0:" + ("yes" if n == 0 else "no"),
+                "--hearing-impaired-flag", "0:" + ("yes" if t.get("sdh") else "no"),
+                "--sub-charset", "0:UTF-8", t["file"]]
+    try:
+        res = quiet_run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+        if res.returncode not in (0, 1):
+            return {"ok": False, "why": f"mkvmerge said: {(res.stdout or '')[-200:]}"}
+        k = _mkvj(tmp)
+        names = [(t.get("properties") or {}).get("track_name") for t in kinds(k, "subtitles")]
+        d1 = float((k.get("container") or {}).get("properties", {}).get("duration") or 0) / 1e9
+        if len(kinds(k, "video")) != len(kinds(j, "video")) or len(kinds(k, "audio")) != len(kinds(j, "audio")) \
+                or len(names) != len(kinds(j, "subtitles")) - 1 + len(tracks) or TRACK_NAME in names \
+                or any(t["name"] not in names for t in tracks) or (dur and abs(dur - d1) > 2):
+            return {"ok": False, "why": "the rebuilt file does not have the tracks it should - nothing was replaced"}
+        from .jobs import outside_commit as _oc
+        rep = fileops.safe_replace(path, tmp, **_oc(path, "submake"))
+        if not getattr(rep, "ok", False):
+            return {"ok": False, "busy": True, "why": f"could not put the rebuilt file in place: {getattr(rep, 'why', '')}"}
+        try:
+            from . import audiolang as _al, integrity as _integ
+            _al.restamp(int(file_id), path)
+            _integ.carry(int(file_id), path)
+        except Exception:                                        # noqa: BLE001
+            pass
+    finally:
+        fileops._quiet_remove(tmp)
+    try:
+        from . import jobs as _jobs
+        pr = quiet_run([_jobs._ffprobe_exe(), "-v", "quiet", "-print_format", "json", "-show_streams",
+                        "-show_format", path], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=180)
+        data = json.loads(pr.stdout or "{}")
+        if data.get("streams"):
+            _jobs.cache_probe(int(file_id), data)
+        # nuarr has no made track here any more: nothing to learn edits from
+        with cursor() as cur:
+            cur.execute("DELETE FROM learn_orig WHERE file_id=? AND tool='submake'", (int(file_id),))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return {"ok": True, "n": len(tracks)}
+
+
+async def _retime(file_id: int, by: str) -> dict:
+    """NEW TIMES FOR THE WORDS THE FILE ALREADY HAS - your edits included.
+
+    The track is read out of the file, every line is found in the audio again,
+    and it goes back only when its words are exactly the same. The track as it
+    was is kept in subs-before-retime."""
+    global _PROC, _STOPPED
+    from .jobs import _ffmpeg_exe
+    from . import sublearn, substyle
+    r = _row(file_id)
+    if not r or not os.path.exists(r["path"]):
+        return {"ok": False, "why": "the file is gone from the library"}
+    label = display_label(r["title"], r["season"], r["episode"], r["path"])
+    lang, t0 = _lang_of(r), time.time()
+    STATE.update(running=True, file_id=file_id, label=label, stage="reading the track", pct=0.0,
+                 duration=float(r["duration"] or 0), note="", started=t0, library=r["library"] or "",
+                 file=os.path.basename(r["path"]), lang=lang)
+    row = {"at": t0, "file_id": file_id, "label": label, "lang": lang, "dub": False, "by": by,
+           "library": r["library"] or "", "file": os.path.basename(r["path"])}
+
+    def no(why):
+        row.update(at=time.time(), ok=False, why=why, secs=round(time.time() - t0))
+        _remember(row)
+        joblog.log(f"subtitle timing: {label} - not changed: {why}", "warn")
+        return {"ok": False, "why": why}
+
+    if real_waiting(file_id):
+        _st(stage="putting the release's own subtitles in", pct=50)
+        try:
+            res = await asyncio.to_thread(put_real, file_id)
+        except Exception as e:                                   # noqa: BLE001
+            res = {"ok": False, "why": f"{type(e).__name__}: {e}"}
+        if res.get("ok"):
+            row.update(at=time.time(), ok=True, where="embedded", secs=round(time.time() - t0),
+                       why=f"real English subtitles ({res['n']}) in place of nuarr's track")
+            _remember(row)
+            joblog.log(f"subtitle timing: {label} - {row['why']}", "ok")
+            return {"ok": True, "why": row["why"]}
+        if res.get("busy"):
+            return no(f"real subtitles are ready, but {res.get('why')}")
+        joblog.log(f"subtitle timing: {label} - real subtitles not used: {res.get('why')}; "
+                   "nuarr's own get new times instead", "warn")
+    was, style = await asyncio.to_thread(_own_track_text, r["path"])
+    if len(substyle.srt_cues(was)) < 3:
+        return no("nuarr's own track is not in the file, or could not be read")
+    style = style or substyle.for_library(r["library"] or "")
+    keep = os.path.join(str(DATA_DIR), "subs-before-retime")
+    os.makedirs(keep, exist_ok=True)
+    src = os.path.join(keep, f"{file_id}.srt")
+    if os.path.exists(src):
+        src = os.path.join(keep, f"{file_id}.{int(t0)}.srt")
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(was)
+    tmp = os.path.join(str(DATA_DIR), "submake.retime.srt")
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    _STOPPED = False
+    p = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.submake_worker", "--src", r["path"], "--out", tmp, "--lang", lang,
+        "--retime", src, "--data", str(DATA_DIR), "--ffmpeg", _ffmpeg_exe(),
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, creationflags=NO_WINDOW)
+    _PROC = p
+    if _W[0] is not None:
+        _W[0].proc = p
+    end: dict = {}
+    while True:
+        ln = await p.stdout.readline()
+        if not ln:
+            break
+        try:
+            d = json.loads(ln.decode("utf-8", "replace"))
+        except Exception:                                        # noqa: BLE001
+            continue
+        if "stage" in d:
+            _st(stage=d["stage"], pct=float(d.get("pct") or 0), note=d.get("note") or "")
+        if d.get("done") or d.get("error"):
+            end = d
+    await p.wait()
+    _PROC = None
+    if _W[0] is not None:
+        _W[0].proc = None
+    if not end.get("done") or not os.path.exists(tmp):
+        return no("stopped by you" if _STOPPED else end.get("error") or f"the worker stopped (exit {p.returncode})")
+    with open(tmp, encoding="utf-8") as f:
+        new = f.read()
+    os.remove(tmp)
+    if _words(new) != _words(was):
+        return no("the retimed track does not have the same words")
+    item = await asyncio.to_thread(keep_pending, file_id, new, style, label, False)
+    row["sidecar"] = os.path.basename(item["srt"])
+    _st(stage="putting it inside the file", pct=97)
+    try:
+        res = await asyncio.to_thread(embed_pending, file_id, False)
+    except Exception as e:                                       # noqa: BLE001
+        res = {"ok": False, "why": f"{type(e).__name__}: {e}"}
+    sublearn.remember_made(file_id, r["path"], new, "submake")
+    row.update(at=time.time(), secs=round(time.time() - t0), style=style)
+    if not res.get("ok"):
+        why = "retimed - waiting to go inside the file: " + str(res.get("why") or "")[:140]
+        row.update(ok=True, where="pending", pending=True, why=why)
+        _remember(row)
+        return {"ok": False, "retry": True, "why": why}
+    row.update(ok=True, where="embedded", why="the same words at their own times")
+    _remember(row)
+    joblog.log(f"subtitle timing: {label} - {end.get('cues')} lines put where they are said, words unchanged "
+               f"({row['secs']} s)", "ok")
+    return {"ok": True, "why": row["why"]}
+
+
+async def make_job(w, file_id: int, overwrite: bool, by: str = "you", dub: bool = False,
+                   retime: bool = False) -> dict:
     """_one() for the job queue: the Worker's card follows, and the outcome
     the maker remembered for this file comes back as {ok, skipped, why}."""
     _W[0] = w
@@ -614,6 +848,13 @@ async def make_job(w, file_id: int, overwrite: bool, by: str = "you", dub: bool 
                 return {"ok": True, "why": "made earlier, now inside the file"}
             return {"ok": False, "retry": True,
                     "why": "still waiting to go inside the file: " + str(res.get("why") or "")[:160]}
+        if retime:
+            try:
+                w.sub_summary = "New times for the subtitles already made - the words stay as they are"
+                w.steps, w.step = ["listen", "put inside the file"], 0
+            except Exception:                                    # noqa: BLE001
+                pass
+            return await _retime(int(file_id), by)
         await _one(int(file_id), bool(overwrite), by, dub)
     finally:
         _W[0] = None
