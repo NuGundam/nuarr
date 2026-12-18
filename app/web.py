@@ -52800,10 +52800,11 @@ function samPaint(){
       <button style="margin-left:auto" onclick="samRun(this)">Run now</button>
     </div>
     <div class="dim" style="font-size:11px;margin:6px 0 4px">Listens to each new episode next to the two before it and the one after,
-      and finds one that is really its neighbour under a new name. Six 30-second clips are matched, so another codec or bitrate does not hide it.
+      and finds one that is really its neighbour under a new name. Length and release group first, then six 30-second clips, the subtitles, and the sound all the way through without intro and credits.
       The dates say which of the two is wrong: if the other was here before this one aired, this is the fake, and
       ${d.mode==='auto'?'it is replaced without asking (the integrity check is on auto)':'it is listed here (the integrity check is on manual)'}.
-      A fake of an episode that has not aired is deleted, and the episode unmonitored until it does. When the dates do not settle it, it is yours.
+      A fake of an episode that has not aired is deleted, and the episode unmonitored until it does. When the dates do not settle it, what is said is
+      compared with both episodes' summaries: sure is handled the same way, likely is named here and left to you.
       Goes back ${d.back_days} days; specials and multi-episode files are skipped.</div>
     <div class="mono" style="font-size:11px;display:flex;gap:14px;flex-wrap:wrap">
       <span>${state}</span>

@@ -19,12 +19,19 @@ COMPARED WITH the two episodes before it and the one after, same season, when
 the lengths are close. Single-episode Sonarr files only; specials are skipped
 (a recap special really is the same sound).
 
+THE ORDER, cheapest first (2026-12-18): the lengths (closer still when both
+come from one release group), two clips, four more, the subtitles of both, and
+then the sound all the way through the body of the episode - the intro and the
+credits left out, and nine tenths of it has to match, which a shared interlude
+cannot do on its own.
+
 WHICH OF THE TWO IS WRONG is never guessed from the sound - that cannot tell.
-It is read from the dates: if the other file was on disk half a day or more
+It is read from the dates first: if the other file was on disk half a day or more
 before this episode aired, then the sound existed before this episode did, and
 this is the fake. That is certain, and the integrity check's mode (auto or
-manual) decides whether the remedy acts. Anything else - two old episodes
-downloaded in one evening - is listed for a person.
+manual) decides whether the remedy acts. When the dates do not say - two old
+episodes downloaded in one evening - what is SAID does: whichep.py. Sure is
+handled like a date; likely names the wrong one and leaves it to a person.
 
 A FAKE OF AN EPISODE THAT HAS NOT AIRED is deleted and the episode is
 unmonitored until its air time, because there is nothing real to search for:
@@ -59,6 +66,10 @@ MIN_HEARD = 4
 LAG_SPREAD_S = 60.0
 QUIET = 0.0008                   # a clip below this RMS proves nothing
 LEN_TOL = 0.12                   # neighbours further apart in length are not compared
+LEN_TOL_GROUP = 0.03             # two files of one release group: one source, so closer
+BODY = (.10, .92)                # the episode without its intro and credits
+BODY_CLIP_S = 15.0
+BODY_SHARE = 0.9                 # of the body has to match
 MIN_LEN_S = 240.0
 BACK_DAYS = 30                   # how far back the first pass looks
 EARLY_S = 12 * 3600.0
@@ -82,6 +93,8 @@ def init() -> None:
                 file_id INTEGER PRIMARY KEY, other_id INTEGER,
                 path TEXT, title TEXT, why TEXT, arr_file_id INTEGER,
                 certain INTEGER DEFAULT 0, at REAL, kept INTEGER DEFAULT 0)""")
+        if "judged" not in {r[1] for r in cur.execute("PRAGMA table_info(same_episode)")}:
+            cur.execute("ALTER TABLE same_episode ADD COLUMN judged INTEGER DEFAULT 0")
     _READY = True
 
 
@@ -167,7 +180,45 @@ def compare(a: dict, b: dict) -> dict:
         return {"verdict": "unknown", "points": pts}
     hits = [x for x in heard if x >= HIT]
     same = len(hits) >= max(MIN_HEARD, HIT_SHARE * len(heard)) and max(lags) - min(lags) <= LAG_SPREAD_S
-    return {"verdict": "same" if same else "different", "points": pts}
+    if not same:
+        return {"verdict": "different", "points": pts}
+    body = through(a, b, sorted(lags)[len(lags) // 2], sa, sb)
+    if body and body["share"] < BODY_SHARE:      # a recap or a clip show, not a copy
+        return {"verdict": "different", "points": pts, "body": body}
+    return {"verdict": "same", "points": pts, "body": body}
+
+
+def through(a: dict, b: dict, lag: float, sa: int, sb: int) -> dict | None:
+    """The sound all the way through the body: {share, heard}. None when too
+    little could be heard. `lag` follows along - a cut break moves it."""
+    d = float(a["duration"])
+    n = int(min(36, max(12, d / 75)))
+    hits = heard = 0
+    for i in range(n):
+        at = d * (BODY[0] + (BODY[1] - BODY[0]) * i / (n - 1))
+        fa = _sound(a["path"], at, BODY_CLIP_S, sa)
+        if fa is None or fa[1] < QUIET or len(fa[0]) < BODY_CLIP_S * SR / HOP * .6:
+            continue
+        r = 0.0
+        for reach in (6.0, REACH_S):             # where it should be, then wider
+            start = max(0.0, at + lag - reach)
+            fb = _sound(b["path"], start, BODY_CLIP_S + 2 * reach, sb)
+            if fb is None:
+                continue
+            r, k = _best(fa[0], fb[0])
+            if r >= HIT:
+                lag = start + k * HOP / SR - at
+                break
+        heard += 1
+        hits += r >= HIT
+    return {"share": round(hits / heard, 3), "heard": heard} if heard >= 8 else None
+
+
+def _length_ok(a: dict, b: dict) -> bool:
+    from .whichep import group
+    ga = group(a["path"])
+    tol = LEN_TOL_GROUP if ga and ga == group(b["path"]) else LEN_TOL
+    return abs(b["duration"] - a["duration"]) <= tol * a["duration"]
 
 
 # --------------------------------------------------------- what to compare --
@@ -237,7 +288,7 @@ def _pending(limit: int = PASS) -> list:
             if pair in seen:
                 continue
             seen.add(pair)
-            if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+            if not _length_ok(r, o):
                 continue
             if (r["id"], o["id"], _key(r, o)) in done or (o["id"], r["id"], _key(o, r)) in done:
                 continue
@@ -252,7 +303,7 @@ def _pending(limit: int = PASS) -> list:
         if o["id"] == r["id"] or pair in seen:
             continue
         seen.add(pair)
-        if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+        if not _length_ok(r, o):
             continue
         if (r["id"], o["id"], _key(r, o)) in done or (o["id"], r["id"], _key(o, r)) in done:
             continue
@@ -306,7 +357,7 @@ def pairs_for(file_id: int) -> list:
         season.sort(key=lambda o: (near.get(_num(o["episode"]), 3), _num(o["episode"])))
         out = []
         for o in season:
-            if abs(o["duration"] - r["duration"]) > LEN_TOL * r["duration"]:
+            if not _length_ok(r, o):
                 continue
             done = cur.execute(
                 "SELECT 1 FROM same_checked WHERE (file_id=? AND other_id=? AND size_key=?) "
@@ -524,36 +575,97 @@ async def _do_one(pair, report=None) -> dict:
     return {"ok": True}
 
 
-async def _found(a: dict, b: dict, res: dict) -> None:
+def _by_words(a: dict, b: dict, eps: list) -> tuple[dict, list]:
+    """(whichep's verdict, other files of the fake's release group numbered the
+    same way off). A whole season shifted by one is not a fake to replace:
+    it is listed, with the rest of them, and never acted on."""
+    from . import whichep
+    try:
+        sums = {(int(e["seasonNumber"]), int(e["episodeNumber"])): (e.get("title") or "", e.get("overview") or "")
+                for e in eps if int(e.get("seasonNumber") or 0) > 0}
+        ka, kb = (int(a["season"]), int(a["episode"])), (int(b["season"]), int(b["episode"]))
+        v = whichep.decide(a["title"], whichep.subtitle(a["path"]), whichep.subtitle(b["path"]), sums, ka, kb)
+        with cursor() as cur:
+            season = [dict(r) for r in cur.execute(
+                f"SELECT {_COLS} FROM files WHERE arr_name=? AND arr_parent_id=? AND season=? "
+                "  AND state NOT IN ('deleted','duplicate') AND id NOT IN (?,?)",
+                (a["arr_name"], a["arr_parent_id"], a["season"], a["id"], b["id"]))]
+
+        def moved(bad, step) -> list:
+            g = whichep.group(bad["path"])
+            sibs = [r for r in season if g and whichep.group(r["path"]) == g and _num(r["episode"]) is not None]
+            sibs.sort(key=lambda r: abs(_num(r["episode"]) - int(bad["episode"])))
+            out = whichep.shifted(a["title"], sibs[:14], sums, step) if len(sibs) >= 3 else []
+            return out if len(out) >= 3 else []
+        ga, gb = whichep.group(a["path"]), whichep.group(b["path"])
+        if v["wrong"] is not None:
+            return v, moved(a, kb[1] - ka[1]) if v["wrong"] == 0 else moved(b, ka[1] - kb[1])
+        if ga == gb:
+            return v, []
+        # THE SUMMARIES ARE TOO THIN FOR THIS PAIR - but a group whose other
+        # episodes of the season are off the same way has this one wrong too.
+        # S03E31 of Craig of the Creek, 2026-12-18: nine more DOLORES files were.
+        ma, mb = moved(a, kb[1] - ka[1]), moved(b, ka[1] - kb[1])
+        if bool(ma) != bool(mb):
+            v.update(wrong=0 if ma else 1, sure=False,
+                     why=f"the rest of the {(ga if ma else gb).upper()} release is off by one the same way")
+            return v, ma or mb
+        return v, []
+    except Exception as e:                                       # noqa: BLE001
+        joblog.log(f"same episode: which one: {type(e).__name__}: {e}", "warn")
+        return {"wrong": None, "sure": False, "why": "", "alike": None}, []
+
+
+async def _found(a: dict, b: dict, res: dict, act: bool = True) -> None:
     eps = await _episodes(a["arr_name"], a["arr_parent_id"])
     by = {(e["seasonNumber"], e["episodeNumber"]): e for e in eps}
     ea = by.get((int(a["season"]), int(a["episode"]))) or {}
     eb = by.get((int(b["season"]), int(b["episode"]))) or {}
     w = judge(a, b, _ts(ea.get("airDateUtc")), _ts(eb.get("airDateUtc")))
-    # when the dates do not say, the one that arrived later is the one listed
+    said, sure, moved = None, w is not None, []
+    if w is None:
+        said, moved = await asyncio.to_thread(_by_words, a, b, eps)
+        w, sure = said["wrong"], bool(said["sure"] and not moved)
+    # when nothing says, the one that arrived later is the one listed
     bad, good, ebad = (a, b, ea) if w == 0 or (w is None and a["first_seen"] >= b["first_seen"]) else (b, a, eb)
     heard = [x for x in res["points"] if x is not None]
     why = (f"same recording as {_tag(good)} ({sum(x >= HIT for x in heard)} of {len(heard)} clips match, "
-           f"{min(heard):.2f}-{max(heard):.2f})")
+           f"{min(heard):.2f}-{max(heard):.2f}")
+    if res.get("body"):
+        why += f"; {res['body']['share']:.0%} of the episode between intro and credits"
+    if said and said.get("alike") is not None:
+        why += f"; subtitles {said['alike']:.0%} alike"
+    why += ")"
     if res.get("sweep"):
         why += ", found by the whole-season sweep"
-    if w is None:
-        why += " - the dates do not say which of the two is the wrong one"
-    else:
+    if said is None:
         why += f"; {_tag(good)} was here before {_tag(bad)} aired"
+    elif w is None:
+        why += " - could not tell which of the two is the wrong one" + (f": {said['why']}" if said["why"] else "")
+    else:
+        why += f". {'This' if sure else 'This is most likely'} {'is ' if sure else ''}the wrong one: {said['why']}"
+    if moved:
+        from .whichep import group
+        why += (f". {group(bad['path']).upper()} looks numbered one off for this season - these too: "
+                + ", ".join(f"E{n:02}" for n in moved))
     with cursor() as cur:
+        # judged again, the answer can be the other file of the pair
+        cur.execute("DELETE FROM same_episode WHERE file_id=? AND other_id=? AND certain=0 AND COALESCE(kept,0)=0",
+                    (good["id"], bad["id"]))
         cur.execute(
-            "INSERT INTO same_episode(file_id,other_id,path,title,why,arr_file_id,certain,at,kept) "
-            "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(file_id) DO UPDATE SET other_id=excluded.other_id, "
-            "path=excluded.path, why=excluded.why, certain=excluded.certain, at=excluded.at, "
+            "INSERT INTO same_episode(file_id,other_id,path,title,why,arr_file_id,certain,at,kept,judged) "
+            "VALUES(?,?,?,?,?,?,?,?,0,1) ON CONFLICT(file_id) DO UPDATE SET other_id=excluded.other_id, "
+            "path=excluded.path, why=excluded.why, certain=excluded.certain, at=excluded.at, judged=1, "
             "kept=CASE WHEN same_episode.arr_file_id=excluded.arr_file_id THEN same_episode.kept ELSE 0 END, "
             "arr_file_id=excluded.arr_file_id",
             (bad["id"], good["id"], bad["path"], f"{bad['title']} {_tag(bad)}", why, bad["arr_file_id"],
-             0 if w is None else 1, time.time()))
+             int(sure and act), time.time()))
     joblog.log(f"same episode: {bad['title']} {_tag(bad)} - {why}", "warn")
-    if w is not None and await _too_many(bad, ebad, why):
+    if not act:
         return
-    if w is not None:
+    if sure and await _too_many(bad, ebad, why):
+        return
+    if sure:
         from . import integrity, remedy
         await remedy.auto([f for f in findings() if f["file_id"] == bad["id"]], KEY,
                           integrity.mode() == "auto")
@@ -563,6 +675,34 @@ async def _found(a: dict, b: dict, res: dict) -> None:
             userinput.rows(fresh=True)
         except Exception:                                        # noqa: BLE001
             pass
+
+
+async def judge_waiting() -> int:
+    """The rows waiting on a person that were listed before whichep.py could
+    say which file is wrong. Names the answer; never acts on an old row."""
+    with cursor() as cur:
+        rows = [dict(r) for r in cur.execute(
+            "SELECT s.file_id, s.other_id, c.detail FROM same_episode s "
+            "  JOIN files f ON f.id=s.file_id AND f.arr_file_id=s.arr_file_id "
+            "  LEFT JOIN same_checked c ON (c.file_id=s.file_id AND c.other_id=s.other_id) "
+            "                           OR (c.file_id=s.other_id AND c.other_id=s.file_id) "
+            " WHERE s.certain=0 AND COALESCE(s.kept,0)=0 AND COALESCE(s.judged,0)=0 "
+            "   AND f.state NOT IN ('deleted','duplicate') GROUP BY s.file_id")]
+        files = {r["id"]: dict(r) for x in rows for i in (x["file_id"], x["other_id"])
+                 for r in cur.execute(f"SELECT {_COLS} FROM files WHERE id=? AND state NOT IN ('deleted','duplicate')", (i,))}
+    n = 0
+    for x in rows:
+        a, b = files.get(x["file_id"]), files.get(x["other_id"])
+        if not a or not b:
+            continue
+        res = await asyncio.to_thread(compare, a, b)
+        if res["verdict"] == "same":
+            await _found(a, b, res, act=False)
+            n += 1
+        elif res["verdict"] == "different":
+            with cursor() as cur:
+                cur.execute("DELETE FROM same_episode WHERE file_id=?", (a["id"],))
+    return n
 
 
 REPEAT_N = 3                     # copies of one fake in a day before searching stops
@@ -817,6 +957,10 @@ async def _hold_loop() -> None:
     from . import schedules
     schedules.register("samecheck", "Episodes held until they air", "Library", 900,
                        what="Monitors an episode again once it airs, after a fake of it was deleted.")
+    try:
+        await judge_waiting()
+    except Exception as e:                                       # noqa: BLE001
+        joblog.log(f"same episode: judging what was waiting: {type(e).__name__}: {e}", "warn")
     while True:
         schedules.beat("samecheck")
         try:
