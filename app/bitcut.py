@@ -878,8 +878,9 @@ def import_wanted(queues: list) -> tuple[list, set]:
 _AUD = re.compile(r"(\d\.\d)")
 
 
-def explain(x: dict) -> dict:
-    """What the % means for this row, in numbers, and what to do about it."""
+def explain(x: dict, ask: bool = True) -> dict:
+    """What the % means for this row, in numbers, and what to do about it.
+    ask=False: never wait for an arr - the languages are used if known."""
     f = _file(x["file_id"])
     secs = float(f.get("duration") or 0)
     res = (_RES.search(x.get("old") or "") or _RES.search(x.get("new") or ""))
@@ -902,7 +903,7 @@ def explain(x: dict) -> dict:
         notes.append("the source went from Blu-ray to a web copy")
     if "x264" in (x.get("new") or "").lower() and re.search(r"x265|h265", x.get("old") or "", re.I):
         notes.append("the codec went from HEVC to H.264, which needs more bits for the same picture")
-    lc = _langs(x)
+    lc = _langs(x) if ask else (x.get("langs") or {})
     out["langs"] = lc
     if lc.get("lost"):
         notes.append("the upgrade dropped " + " and ".join(lc["lost"]) + " audio")
@@ -1162,11 +1163,41 @@ async def watch() -> None:
             AUTO["next_at"] = time.time() + sweep_s()
 
 
+# A PAGE NEVER WAITS FOR AN ARR (2026-12-18). The snapshot looked up the
+# language change of any row that had none, on the request: one settled
+# Detective Conan row, whose whole history Sonarr takes over a minute to give,
+# failed every time, was never remembered, and held /api/bitcut - and the
+# Janitor page, which waited for it - until the links to that page looked dead.
+# The rows still open are looked up behind the page, one at a time, and one
+# that fails is left alone for an hour.
+_LANG_RETRY: dict = {}
+_LANG_BUSY = __import__("threading").Lock()
+
+
+def _lang_due() -> list:
+    return [x for x in _load() if "langs" not in x and x.get("state") in ("open", "none")
+            and time.time() >= _LANG_RETRY.get(x["file_id"], 0)]
+
+
+def _fill_langs() -> None:
+    if not _LANG_BUSY.acquire(blocking=False):
+        return
+    try:
+        for x in _lang_due():
+            _langs(x)
+            if "langs" not in x:
+                _LANG_RETRY[x["file_id"]] = time.time() + 3600
+    finally:
+        _LANG_BUSY.release()
+
+
 def snapshot() -> dict:
     rows = _load()
+    if not _LANG_BUSY.locked() and _lang_due():
+        __import__("threading").Thread(target=_fill_langs, daemon=True, name="bitcut-langs").start()
     for x in rows:
         try:
-            x["why"] = explain(x)
+            x["why"] = explain(x, ask=False)
         except Exception:                                        # noqa: BLE001
             x["why"] = {}
     return {"rows": rows, "open": sum(1 for x in rows if x.get("state") == "open"),

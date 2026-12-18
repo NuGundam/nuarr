@@ -68,7 +68,7 @@ def _gather() -> list[dict]:
     def _subfacts():
         from . import subscan
         return (subscan.counts() or {}).get("left")
-    add("subfacts", "Subtitle facts", _subfacts, goto="/settings#subtitles")
+    add("subfacts", "Subtitle facts", _subfacts, goto="/settings#lang")
 
     def _hs():
         from . import hardsub
@@ -119,7 +119,7 @@ def _gather() -> list[dict]:
         from . import subtiming
         n = subtiming._WAIT["n"]
         return None if n < 0 else n
-    add("subtiming", "Subtitle timing", _st, goto="/settings#subtiming")
+    add("subtiming", "Subtitle timing", _st, goto="/settings#subai")
 
     def _same():
         from . import samecheck

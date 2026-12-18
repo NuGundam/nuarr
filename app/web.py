@@ -3868,7 +3868,11 @@ async def _memo_json(key: str, ttl: float, fn, *args, **kw) -> Response:
     return Response(await _amemo_bg(key, ttl, _build), media_type="application/json")
 
 
-async def _amemo_bg(key: str, ttl: float, fn):
+async def _amemo_bg(key: str, ttl: float, fn, max_stale: float = 0.0):
+    """max_stale: an answer older than this is not handed out while a new one
+    can be had - the caller waits for it, up to eight seconds. Without it the
+    first look after an hour with no page open got the hour-old numbers: "next
+    check due now", and warnings that had cleared (2026-12-18)."""
     import asyncio as _a
     v = _AMEMO.get(key)
     now = time.time()
@@ -3881,7 +3885,10 @@ async def _amemo_bg(key: str, ttl: float, fn):
                 _AMEMO[key] = {"at": time.time(), "v": r, "busy": False}
             except Exception:                                # noqa: BLE001
                 _AMEMO[key]["busy"] = False
-        _a.create_task(_refresh())
+        v["task"] = _a.create_task(_refresh())
+    if v and max_stale and now - v["at"] > max_stale and v.get("task"):
+        await _a.wait({v["task"]}, timeout=8.0)
+        return _AMEMO[key]["v"]
     if v:
         return v["v"]
     # THE FIRST COMPUTATION HAPPENS ONCE, HOWEVER MANY ASK. With nothing
@@ -3958,7 +3965,7 @@ async def api_summary():
     boot still waits once.
     """
     return await _amemo_bg("summary", 3.0,
-                           lambda: asyncio.to_thread(_summary_impl))
+                           lambda: asyncio.to_thread(_summary_impl), max_stale=30.0)
 
 
 def _summary_impl():
@@ -4170,123 +4177,17 @@ def _summary_impl():
     # files and the audio page had unresolved tracks. Each entry names its
     # source and where to go; each source is a cheap read, because this rides
     # the stats poll.
-    attention: list[dict] = []
-    if errors.get("n"):
-        attention.append({"what": "file errors", "n": int(errors["n"]),
-                          "goto": "errors"})
+    #
+    # COUNTED FROM THE PANEL'S OWN LIST (2026-12-18). The tile used to ask each
+    # source again by itself, at another moment and by slightly other rules, so
+    # it could say "arr health 3" over a panel listing two, and leave out a
+    # kind the panel showed. Both now read one build: _attn_now, _attn_tile.
+    attn: dict = {"tile": [], "at": 0.0}
     try:
-        # OUTSTANDING, NOT EVER-FOUND. audit_runs.pending is the count AT THE
-        # MOMENT that run finished; the self-healer then queues, fixes and
-        # re-verifies each one. Reading the snapshot made the tile say
-        # "rule check 3" while the page itself said "3 found, all since
-        # fixed" - a number that could only ever go up. The heal rows carry
-        # the live state, so a fixed finding leaves the tile the moment it
-        # is fixed.
-        # 'gone' is retired, not outstanding: the file it described was
-        # replaced by the arr - see audit.retire_gone().
-        arow = _rows("SELECT COUNT(*) n FROM audit_heals "
-                     "WHERE state NOT IN ('fixed','gone')")
-        if arow and arow[0]["n"]:
-            attention.append({"what": "rule check", "n": int(arow[0]["n"]),
-                              "note": "still breaking a rule",
-                              "goto": "/settings#ruleschk"})
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # A track listened to and refused is only outstanding while it is
-        # STILL untagged - once the tag is written (by nuarr or by hand) the
-        # row is history, not work.
-        al = _rows("SELECT COUNT(*) n FROM audio_lang a "
-                   "JOIN files f ON f.id = a.file_id "
-                   " WHERE COALESCE(a.code,'') = '' "
-                   "   AND f.state NOT IN ('deleted','duplicate') "
-                   "   AND (f.audio_langs = '-' OR f.audio_langs LIKE '-,%' "
-                   "        OR f.audio_langs LIKE '%,-' "
-                   "        OR f.audio_langs LIKE '%,-,%')")
-        if al and al[0]["n"]:
-            attention.append({"what": "audio language", "n": int(al[0]["n"]),
-                              "note": "listened, no confident answer",
-                              "goto": "/settings#alang@alAskPanel"})
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # COUNTED OFF THE SAME LIST THE PANEL SHOWS, so the tile can never
-        # again claim two of something the panel has none of.
-        _ah = arrhealth.warnings_list(10_000)
-        if _ah:
-            _first = _ah[0]
-            attention.append({"what": "arr health", "n": len(_ah),
-                              "note": (f"{_first['arr']}: "
-                                       f"{_first['source'] or _first['type']}"
-                                       + (f" and {len(_ah) - 1} more"
-                                          if len(_ah) > 1 else "")),
-                              "goto": "/settings#arrs@arrHealth"})
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # Records that disagree with the file on disk. Whether this is work
-        # for a person depends on the mode and on whether a correction has
-        # already been refused, so the decision lives in one place next to
-        # the data - see arrsync.attention().
-        from . import arrsync as _as
-        _row = _as.attention()
-        if _row:
-            attention.append(_row)
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # Titles that name a format the file does not have. Same rule as
-        # above: raised when a person has to act, silent when auto mode is
-        # already handling it - see audiotitle.attention().
-        from . import audiotitle as _at
-        _row = _at.attention()
-        if _row:
-            attention.append(_row)
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # The subtitle half of the same idea: a track whose title claims signs
-        # only while carrying a full episode of dialogue. Same rule, same
-        # silence in auto - see subtitletitle.attention().
-        from . import subtitletitle as _stt
-        _row = _stt.attention()
-        if _row:
-            attention.append(_row)
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # AND THE ONE THAT IS ALWAYS A DECISION. A track tagged a language it
-        # is not can be corrected safely, but a release that shipped one
-        # language twice while claiming two is a blocklist call - and a
-        # blocklist call belongs on the tile that means "this needs you".
-        # There is no auto mode quietly handling these, so unlike the three
-        # above it is raised in every mode.
-        from . import audiolang as _alg
-        _row = _alg.attention()
-        if _row:
-            attention.append(_row)
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # Files an arr manages that nuarr has no row for. Same rule again:
-        # raised when a person has to act, silent when auto mode has it - see
-        # arrgap.attention().
-        from . import arrgap as _ag
-        _row = _ag.attention()
-        if _row:
-            attention.append(_row)
-    except Exception:                                    # noqa: BLE001
-        pass
-    try:
-        # THE QUESTIONS NUARR WILL NOT ANSWER FOR YOU - Subtitle and Audio
-        # User Input, Raws, bitrate cuts, banned terms that hit a title, TVDB
-        # re-ids left over. Each counted the way its own panel counts it, each
-        # linking straight to that panel. See userinput.py.
-        from . import userinput as _ui
-        for _r in _ui.rows():
-            attention.append({k: _r[k] for k in ("what", "n", "note", "goto")})
-    except Exception:                                    # noqa: BLE001
-        pass
+        attn = _attn_now(10.0)
+    except Exception as e:                                   # noqa: BLE001
+        joblog.log(f"attention list: {type(e).__name__}: {e}", "warn")
+    attention = attn["tile"]
     # THE HEALTH VERDICT RIDES ALONG, so the dashboard can carry a tile
     # without a second request. api_health() is a handful of counted queries
     # and cached module reads, and this whole summary is memoised for 5s, so
@@ -4330,7 +4231,7 @@ def _summary_impl():
         pass
     return {"states": states, "disks": disks, "pool_trend": pool_trend, "libraries": libs,
             "health": health, "work": work,
-            "saved": saved, "attention": attention, "held": held,
+            "saved": saved, "attention": attention, "attention_at": attn["at"], "held": held,
             "errors": errors, "error_kinds": err_kinds,
             "totals": totals, "orphans": orphans, "extras": extras,
             "extras_cutoff_mb": SETTINGS.min_orphan_size_mb,
@@ -11704,6 +11605,7 @@ def api_bitcut_every(h: float):
 def api_dlleft():
     """Downloads left in the completed folder that no queue or client lists."""
     from . import dlleft
+    dlleft.still_there()
     return dlleft.snapshot()
 
 
@@ -13521,37 +13423,71 @@ def api_activity(q: str = "", page: int = 1, page_size: int = 50):
 # request gets it immediately and, when it is older than twenty seconds, a
 # rebuild runs behind it; fresh=1 (Refresh, and after an action) still builds
 # now. A minute after start it is built once so the first open has something.
-_ATTN_LAST: dict = {"at": 0.0, "d": None, "busy": False}
+_ATTN_LAST: dict = {"at": 0.0, "d": None}
+_ATTN_LOCK = __import__("threading").Lock()
 
 
-def _attn_build(limit: int, fresh: bool) -> dict:
-    d = _attention(limit, fresh)
-    _ATTN_LAST.update(at=time.time(), d=d)
-    return d
+def _attn_now(max_age: float, fresh: bool = False) -> dict:
+    """THE one list, no older than max_age. The tile and the panel both read
+    it, and only one thread builds it at a time; the rest take its answer."""
+    asked = time.time()
+    with _ATTN_LOCK:
+        d, at = _ATTN_LAST["d"], _ATTN_LAST["at"]
+        if d is not None and (at >= asked or (not fresh and asked - at <= max_age)):
+            return d
+        at = time.time()
+        d = _attention(400, fresh)
+        d["at"] = at
+        d["tile"] = _attn_tile(d["items"])
+        _ATTN_LAST.update(at=at, d=d)
+        return d
 
 
-async def _attn_refresh(limit: int = 400) -> None:
-    if _ATTN_LAST["busy"]:
-        return
-    _ATTN_LAST["busy"] = True
+def _attn_tile(items: list) -> list:
+    """The panel's rows as the tile's counts. n_total is the real number where
+    the panel shows only the first few. Held files have a tile of their own."""
+    out: dict = {}
+    for it in items:
+        if it["source"] == "held files":
+            continue
+        g = out.setdefault(it["source"], {"what": it["source"], "n": 0,
+                                          "note": it.get("note") or it.get("title") or "",
+                                          "goto": "errors" if it["source"] == "file errors" else it.get("goto") or ""})
+        g["n"] = int(it["n_total"]) if it.get("n_total") else g["n"] + 1
+    return list(out.values())
+
+
+async def _attn_refresh() -> None:
     try:
-        await asyncio.to_thread(_attn_build, limit, False)
+        await asyncio.to_thread(_attn_now, 0.0)
     except Exception:                                        # noqa: BLE001
         pass
-    finally:
-        _ATTN_LAST["busy"] = False
 
 
 @app.get("/api/attention")
-async def api_attention(limit: int = 400, fresh: int = 0):
-    d = _ATTN_LAST["d"]
-    if fresh or d is None:
-        d = await asyncio.to_thread(_attn_build, limit, bool(fresh))
-        return d | {"age_s": 0}
-    age = time.time() - _ATTN_LAST["at"]
-    if age > 20:
-        asyncio.create_task(_attn_refresh(limit))
-    return d | {"age_s": round(age)}
+async def api_attention(fresh: int = 0):
+    """Never older than twenty seconds, unless a new build takes over four."""
+    t = asyncio.create_task(asyncio.to_thread(_attn_now, 20.0, bool(fresh)))
+    last = _ATTN_LAST["d"]
+    if not fresh and last is not None:
+        done, _ = await asyncio.wait({t}, timeout=4.0)
+        d = t.result() if done else last
+    else:
+        d = await t
+    return d | {"age_s": round(time.time() - d["at"])}
+
+
+@app.post("/api/attention/recheck")
+async def api_attention_recheck():
+    """Not the saved answers again but the things themselves - the indexers
+    (and their repair), both arrs' health, the download folder."""
+    from . import arrhealth as _ahl, dlleft as _dll
+    r = await asyncio.gather(_ahl.recheck(), asyncio.to_thread(_dll.scan), return_exceptions=True)
+    for e in r:
+        if isinstance(e, Exception):
+            joblog.log(f"attention recheck: {type(e).__name__}: {e}", "warn")
+    d = await asyncio.to_thread(_attn_now, 0.0, True)
+    return d | {"age_s": 0}
 
 
 def _attention(limit: int = 400, fresh: bool = False):
@@ -13580,6 +13516,9 @@ def _attention(limit: int = 400, fresh: bool = False):
         "       size, pool_disk, processed_at, updated_at FROM files "
         "WHERE state='error' ORDER BY COALESCE(processed_at,0) DESC "
         "LIMIT ?", (limit,))
+    n_errs = len(errs)
+    if n_errs >= limit:
+        n_errs = (rows("SELECT COUNT(*) n FROM files WHERE state='error'") or [{"n": n_errs}])[0]["n"]
     jobs_of: dict = {}
     ids = [r["id"] for r in errs]
     for i in range(0, len(ids), 400):
@@ -13603,7 +13542,7 @@ def _attention(limit: int = 400, fresh: bool = False):
                     "size": r["size"] or 0, "pool_disk": r["pool_disk"] or "",
                     "at": r["processed_at"] or r["updated_at"] or 0,
                     "job_id": j.get("job_id") or "",
-                    "goto": "", "act": "errors",
+                    "goto": "", "act": "errors", "n_total": n_errs,
                     "refetch_kind": kind, "refetch_why": why})
 
     for r in rows(
@@ -13649,7 +13588,7 @@ def _attention(limit: int = 400, fresh: bool = False):
     try:
         from . import audiolang as _alg
         _owned = _alg.queue_owns()           # same rule as the tile: one file, one row
-        for m in _alg.mismatches(limit)[:limit]:
+        for m in (_alg.mismatches(limit)[:limit] if _alg.attention() else []):
             if int(m["file_id"]) in _owned:
                 continue
             out.append({
@@ -13673,13 +13612,20 @@ def _attention(limit: int = 400, fresh: bool = False):
         # This walked STATE["warning_list"], which arrhealth has never set -
         # so the source could never produce a row, and the tile's "arr health
         # 2" sat over an empty panel. See arrhealth.warnings_list.
+        # AN INDEXER WARNING GOES TO THE INDEXER, where it can be tested or
+        # switched off; the rest go to the arr's own card.
+        from . import svcnurse
         for w in arrhealth.warnings_list(limit):
+            names = w.get("indexers") or []
             out.append({
                 "source": "arr health", "id": 0,
                 "title": f"{w['arr']}: {w['source'] or w['type']}",
                 "path": "", "detail": w["message"] or w["type"],
+                "note": f"{w['arr']}: {w['message'] or w['type']}",
+                "known": " ".join(f"{n}: {y}" for n in names for y in [svcnurse.why_down(n)] if y),
                 "url": w["url"], "level": w["level"],
-                "goto": "/settings#arrs@arrHealth", "act": ""})
+                "goto": "/settings#indexers@idxBody" if names else "/settings#arrs@arrHealth",
+                "row": names[0] if names else f"{w['arr']}|{w['source']}", "act": ""})
     except Exception:                                        # noqa: BLE001
         pass
     try:
@@ -13687,7 +13633,8 @@ def _attention(limit: int = 400, fresh: bool = False):
         # Asking arrsync.attention() first means the panel can never list rows
         # the tile is not counting, or stay empty while the tile says three.
         from . import arrsync as _as
-        if _as.attention():
+        _arow = _as.attention()
+        if _arow:
             fails = _as._CACHE.get("failures") or []
             for f in fails[:limit]:
                 out.append({"source": "arr disagreement", "id": 0,
@@ -13695,7 +13642,8 @@ def _attention(limit: int = 400, fresh: bool = False):
                                      f"{f.get('check', '')} could not be "
                                      f"corrected",
                             "path": "", "detail": f.get("why", ""),
-                            "goto": "/settings#arrsync", "act": ""})
+                            "goto": "/settings#arrsync", "act": "",
+                            "n_total": _arow["n"], "note": _arow["note"]})
             if not fails:
                 for r in ((_as._CACHE.get("data") or {})
                           .get("list") or [])[:limit]:
@@ -13704,9 +13652,21 @@ def _attention(limit: int = 400, fresh: bool = False):
                                 "path": r.get("path") or "",
                                 "detail": f"{r.get('check', '')}: the arr's "
                                           f"record does not match the file",
-                                "goto": "/settings#arrsync", "act": ""})
+                                "goto": "/settings#arrsync", "act": "",
+                            "n_total": _arow["n"], "note": _arow["note"]})
     except Exception:                                        # noqa: BLE001
         pass
+
+    # THREE THE TILE COUNTED AND THIS LIST LEFT OUT: one row each, with the
+    # number and the way to the page that has them.
+    for _m in ("audiotitle", "subtitletitle", "arrgap"):
+        try:
+            _row = __import__("importlib").import_module("." + _m, __package__).attention()
+            if _row:
+                out.append({"source": _row["what"], "id": 0, "title": f"{_row['n']} {_row['note']}", "path": "",
+                            "detail": "", "goto": _row["goto"], "act": "", "n_total": _row["n"], "note": _row["note"]})
+        except Exception:                                    # noqa: BLE001
+            pass
 
     try:
         from . import userinput as _ui
@@ -13714,7 +13674,7 @@ def _attention(limit: int = 400, fresh: bool = False):
             its = _r.get("items") or [{"title": _r["note"], "detail": ""}]
             for it in its:
                 out.append({"source": _r["what"], "id": 0, "title": it.get("title") or "",
-                            "path": "", "detail": it.get("detail") or "",
+                            "path": "", "detail": it.get("detail") or "", "row": str(it.get("row") or ""),
                             "goto": _r["goto"], "act": "", "n_total": _r["n"],
                             "note": _r["note"]})
     except Exception:                                        # noqa: BLE001
@@ -19103,7 +19063,7 @@ html.mobile.wide #doneBox th:nth-child(5){width:190px !important}
       <input id="attnQ" placeholder="filter by title or path" style="width:280px"
              oninput="attnPaint()">
       <span id="attnCount" class="dim" style="margin-left:8px"></span>
-      <button onclick="loadAttention(true)" style="margin-left:8px">Refresh</button>
+      <button onclick="attnRecheck()" style="margin-left:8px" title="Asks the arrs, the indexers and the download folder again, and repairs what can be repaired - up to a minute or two">Recheck</button>
     </div>
     <div id="attnBody" class="scrollbox nohz" style="height:420px"></div>
   </div>
@@ -20199,8 +20159,37 @@ function paintLibBox(){
   setHTML(pop, h);
 }
 
+// THE TILE FROM THE PANEL'S LIST, whichever of the two was asked last, so the
+// number on one is always the number on the other.
+let _attnTileAt=0;
+function attnTileText(att){
+  return att.length
+    ? esc((att.length===1 && att[0].note
+            ? `${att[0].what}: ${att[0].note}`
+            : att.map(a=>`${a.what} ${fmt(a.n)}`).join(' · ')).slice(0,110))
+    : 'nothing needs attention';
+}
+function attnTilePaint(d){
+  if(!d || !d.tile || (d.at||0)<_attnTileAt) return;
+  _attnTileAt=d.at||0;
+  const c=document.querySelector('.card[data-k="Attention"]'); if(!c) return;
+  const v=c.querySelector('.v'), t=c.querySelector('.s');
+  if(v) v.textContent=fmt(d.tile.reduce((t,a)=>t+(a.n||0),0));
+  if(t) t.innerHTML=attnTileText(d.tile);
+}
 async function loadAll(){
-  const s=await (await fetch('/api/summary')).json();
+  const cardsEl=document.getElementById('cards');
+  let s;
+  try{
+    const r=await fetch('/api/summary'); if(!r.ok) throw new Error('HTTP '+r.status);
+    s=await r.json();
+    if(cardsEl){ cardsEl.style.opacity=''; cardsEl.title=''; }
+  }catch(e){
+    // OLD NUMBERS LOOK OLD. With no answer the tiles kept their last values
+    // and looked live; they are dimmed until one arrives.
+    if(cardsEl){ cardsEl.style.opacity='.45'; cardsEl.title='nuarr is not answering - these numbers are from before'; }
+    throw e;
+  }
   // SPACE SAVED, BESIDE THE LIBRARY SIZE IT IS A FACT ABOUT.
   //
   // Not a header chip: cpu, gpu, ram and processes are all live meters that
@@ -20361,7 +20350,7 @@ async function loadAll(){
       const left = sw.next_run - Date.now()/1000;
       // A next-run in the past means the loop is between its sleep and its
       // next pass; "due now" is honest, a negative countdown is not.
-      return `<span class="dim">next check ${left>1?`in ${hms(left)}`:'due now'}</span>`;
+      return `<span class="dim">next check ${left>1?`in ${hms(left)}`:left>-90?'starting':`late by ${hms(-left)}`}</span>`;
     }
     return idleText;
   };
@@ -20412,18 +20401,14 @@ async function loadAll(){
   // "nothing needs attention" while the rule check held broken files and the
   // audio page had unresolved tracks. It now sums every source the server
   // flags and names the loudest one.
-  const att=s.attention||[];
+  // Counted by the server from the panel's own list (_attn_tile). If the panel
+  // has already shown a newer list than this summary carries, that one stands.
+  const att=((s.attention_at||0)>=_attnTileAt || !_attn || !_attn.tile) ? (s.attention||[]) : _attn.tile;
+  _attnTileAt=Math.max(_attnTileAt, s.attention_at||0);
   const attN=att.reduce((t,a)=>t+(a.n||0),0);
-  // AND WHEN THERE IS ONLY ONE KIND, SAY WHICH ONE IT IS. "arr health 2"
-  // names a category and nothing inside it; every source already sends a
-  // `note` saying what the loudest of them actually is, and the tile was
-  // dropping it. With two or more kinds in play the list of counts is the
-  // more useful line, so that is kept.
-  const attTop=att.length
-    ? esc(att.length===1 && att[0].note
-            ? `${att[0].what}: ${att[0].note}`
-            : att.map(a=>`${a.what} ${fmt(a.n)}`).join(' \u00b7 ')).slice(0,72)
-    : 'nothing needs attention';
+  const attTop=attnTileText(att);
+  const attP=document.getElementById('attnPanel');
+  if(attP && attP.offsetParent!==null && (s.attention_at||0)>((_attn&&_attn.at)||0)+1) loadAttention();
   // GO WHERE THE WORK IS. The tile used to open the file-ERRORS list whatever
   // it was counting, so rule-check findings and unresolved audio languages -
   // which live in other tables entirely - produced a number and then an empty
@@ -22157,6 +22142,17 @@ async function attnOpen(q){
 // all to show. `force` (Refresh, and after an action) still asks for fresh,
 // but no longer hides the list while it waits.
 let _attnSeq=0;
+// RECHECK ASKS THE THINGS, NOT THE LIST: the indexers are searched and
+// repaired, both arrs look at themselves again, the download folder is read.
+async function attnRecheck(){
+  const cnt=document.getElementById('attnCount'); if(cnt) cnt.textContent='rechecking the arrs, indexers and downloads…';
+  try{
+    const r=await fetch('/api/attention/recheck',{method:'POST'}); if(!r.ok) throw new Error('HTTP '+r.status);
+    const d=await r.json(); d._seen=true;
+    if((d.at||0)>=((_attn&&_attn.at)||0)){ _attn=d; attnTilePaint(d); }
+  }catch(e){ if(cnt) cnt.textContent='the recheck failed: '+String(e&&e.message||e); return; }
+  attnPaint();
+}
 async function loadAttention(force){
   const p=document.getElementById('attnPanel');
   if(p) p.style.display='';
@@ -22172,11 +22168,11 @@ async function loadAttention(force){
     // the last answer first - it is there at once
     const d=await get('');
     if(seq!==_attnSeq) return;
-    _attn=d; attnPaint();
+    _attn=d; attnPaint(); attnTilePaint(d);
     if(force || d.age_s>20){
       const f=await get('?fresh=1');
       if(seq!==_attnSeq) return;
-      _attn=f; attnPaint();
+      _attn=f; attnPaint(); attnTilePaint(f);
     }
   }catch(e){ if(b && !have) b.innerHTML='<div class="dim" style="padding:14px">could not load</div>'; }
 }
@@ -22197,10 +22193,18 @@ const ATTN_STYLE={
   'bitrate cuts':   ['#e8a33d','an upgrade cut the picture - find a fuller copy, or keep'],
   'banned terms':   ['#e0575b','a banned term also matches a show title'],
   'tvdb re-ids':    ['#e2b341','TheTVDB re-added a series and the repair could not match it'],
-  'download leftovers': ['#e2b341','left in the download folder with video in it - import, delete or keep'],
+  'download leftovers': ['#e2b341','left in the download folder - import, delete or keep'],
+  'same episode twice': ['#e8a33d','two episodes hold one recording - say which is the wrong one'],
+  'audio titles':   ['#e2b341','an audio track is titled as something it is not'],
+  'subtitle titles': ['#e2b341','a subtitle track is titled as something it is not'],
+  'files not walked': ['#e2b341','the arrs track these and nuarr has no entry'],
   'held files':     ['#a371f7','nothing works on these until you answer - only read-only checks run'],
 };
 
+// #page@panel~row - the row itself, not just the panel it is in (goSection).
+function attnHref(it){
+  return it.goto + (it.row && it.goto.includes('@') ? '~'+encodeURIComponent(it.row) : '');
+}
 function attnPaint(){
   const b=document.getElementById('attnBody');
   if(!b) return;
@@ -22285,9 +22289,12 @@ function attnPaint(){
       // Erik: "no info or link to issue".
       const warn = it.refetch_kind==='content' || it.level==='error';
       h+=`<div style="padding:3px 14px 6px 26px">
-        <div style="font-size:12px;display:flex;align-items:center;flex-wrap:wrap">${esc(it.title||it.path||'(unnamed)')}${act}</div>
+        <div style="font-size:12px;display:flex;align-items:center;flex-wrap:wrap">${it.goto
+          ? `<a href="${esc(attnHref(it))}" title="go to this one" style="color:inherit">${esc(it.title||it.path||'(unnamed)')} <span style="color:var(--acc)">→</span></a>`
+          : esc(it.title||it.path||'(unnamed)')}${act}</div>
         ${it.detail?`<div class="${warn?'':'dim'}" style="font-size:11px${
             it.level==='error'?';color:var(--bad)':warn?';color:var(--warn)':''}">${esc(it.detail)}</div>`:''}
+        ${it.known?`<div style="font-size:11px;margin-top:1px">${esc(it.known)}</div>`:''}
         ${it.url?`<div style="font-size:10.5px;margin-top:1px"><a href="${esc(it.url)}"
             target="_blank" rel="noopener noreferrer"
             title="${esc(it.url)}">what this means, on the arr's own wiki →</a></div>`:''}
@@ -38092,7 +38099,7 @@ function idxPaint(){
         <td title="since the indexer was added to Prowlarr">ALL TIME</td>
         <td title="share of queries that failed, all time">FAIL</td><td title="average response">SPEED</td>
         <td title="outages the nurse has seen, and the hours they lasted">RECORD</td><td></td></tr>
-      ${rows.map(r=>`<tr style="border-top:1px solid var(--line);${r.enabled?'':'opacity:.6'}">
+      ${rows.map(r=>`<tr data-row="${esc(r.name)}" style="border-top:1px solid var(--line);${r.enabled?'':'opacity:.6'}">
         <td style="padding:5px 6px"><b>${esc(r.name)}</b>
           <div class="dim" style="font-size:10px">${esc(r.protocol||'')} · ${esc(r.privacy||'')}${r.proxy?' · <span title="sent through the Cloudflare proxy (Byparr)">via proxy</span>':''}</div>${res(r)}</td>
         <td>${st(r)}</td><td class="mono">${r.priority}</td>
@@ -39135,7 +39142,7 @@ function _arrHealthPaint(el, d){
     // Switched-off rows go last, because the ones being counted are the ones
     // being read; and they stay visible, because a silenced check you cannot
     // find is a silenced check you cannot undo.
-    const one=h=>`<div class="${h.muted?'dim':(h.level==='error'?'err':'dim')}"
+    const one=h=>`<div data-row="${esc(a.arr+'|'+(h.source||''))}" class="${h.muted?'dim':(h.level==='error'?'err':'dim')}"
            style="font-size:11px;margin-top:3px;line-height:1.45;display:flex;
              gap:7px;align-items:baseline${h.muted?';opacity:.55':''}">
            <button class="ahsw${h.muted?' off':''}" title="${h.muted
@@ -52467,7 +52474,7 @@ async function loadArrsTab(refresh){
   // something lately, then the rest; switched-off scripts sink to the bottom.
   const now=Date.now()/1000, rbs=d.release_ban||{}, qjs=d.queue_janitor||{};
   const dw=d.download_watch||{}, dwBad=(dw.clients||[]).filter(c=>c.state==='down'||c.state==='hung');
-  let bcOpen=0; try{ const b=await (await fetch('/api/bitcut')).json(); bcOpen=(b.rows||[]).filter(r=>r.state==='open').length; }catch(e){}
+  let bcOpen=0; try{ const b=await (await fetch('/api/bitcut',{signal:AbortSignal.timeout(2000)})).json(); bcOpen=(b.rows||[]).filter(r=>r.state==='open').length; }catch(e){}
   const recent=st=>st&&st.last_run&&now-st.last_run<6*3600;
   const attn={
     profile_guard:{need:(!(d.split_profiles?.radarr||[]).length&&!(d.split_profiles?.sonarr||[]).length)?'no profiles listed':'',
@@ -52770,7 +52777,7 @@ function samPaint(){
   const openRows=rows.filter(isOpen), doneRows=rows.filter(x=>!isOpen(x));
   const rowHtml=x=>{
     const s=ST[x.state]||['#8b949e',x.state], open=isOpen(x);
-    return `<tr>
+    return `<tr data-row="${x.file_id}">
       <td class="l" style="white-space:normal"><b>${esc(x.title)}</b> <span class="dim">· ${ago(x.at)}</span>
         <div class="dim mono" style="font-size:10px;word-break:break-word">${esc(name(x.path))}</div>
         <div class="dim mono" style="font-size:10px;word-break:break-word">= ${esc(name(x.other))}</div></td>
@@ -53342,7 +53349,7 @@ function dlPaint(){
     @keyframes dlrot{to{transform:rotate(360deg)}}
   </style><div style="font-size:11px;font-weight:600">Left in the download folder
       <span class="dim" style="font-weight:400">${(_dl.roots||[]).map(esc).join(', ')||'-'} ·
-      ${rows.length?fmt(rows.length)+' with video in them, yours to decide':'nothing with video left behind'}
+      ${rows.length?fmt(rows.length)+' yours to decide':'nothing left behind'}
       ${_dl.removed_total?` · ${fmt(_dl.removed_total)} empty folder(s) recycled since start`:''}
       ${_dl.at?` · looked ${ago(_dl.at)}`:''}</span>
       <button class="rmb" style="margin-left:6px" onclick="dlScan(this)">Look now</button></div>
@@ -53365,7 +53372,7 @@ function dlPaint(){
         <th class="l">FOLDER</th><th class="c">SIZE</th><th class="c">VIDEOS</th>
         <th class="c">AGE</th><th class="c">ARR</th><th class="r"></th></tr></thead><tbody>${rows.map((r,i)=>{
         const h=r.handed||{}, st=DL_STATE[h.state]||null, busy=_dlBusy.has(r.path);
-        return `<tr data-i="${i}">
+        return `<tr data-i="${i}" data-row="${esc(r.path)}">
         <td class="c"><input type="checkbox" ${_dlSel.has(r.path)?'checked':''} onclick="dlPick(${i},event)"></td>
         <td class="l" title="${esc(r.path)}"><b>${esc(r.name)}</b><div class="dim mono" style="font-size:10px;overflow:hidden;text-overflow:ellipsis">${esc((r.videos||[]).slice(0,2).join(' · '))}${r.n_videos>2?` +${r.n_videos-2}`:''}</div>
           ${r.match?`<div style="font-size:10px;color:#8b949e">${r.kind==='sonarr'?'Sonarr':'Radarr'} knows it: ${esc(r.match)}</div>`:`<div style="font-size:10px;color:#8b949e">neither arr recognises the name - ${r.kind==='sonarr'?'looks like episodes':'looks like a film'}</div>`}
@@ -55618,51 +55625,76 @@ _SETTINGS_SHIM = """
   // page you then scroll looking for them. The panel is often painted a
   // moment after the page opens, so this waits for it (up to 15 s), brings it
   // to the middle of the screen and outlines it for a couple of seconds.
-  function goSection(id){
-    const t0=Date.now();
+  let _goSeq=0;
+  function goNote(txt){
+    let n=document.getElementById('goNote');
+    if(!n){ n=document.createElement('div'); n.id='goNote'; document.body.appendChild(n);
+      n.style.cssText='position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:9999;max-width:88vw;'
+        +'padding:9px 14px;border:1px solid var(--line);border-radius:8px;background:#161b22;font-size:12.5px;box-shadow:0 4px 18px rgba(0,0,0,.5)'; }
+    n.textContent=txt; n.style.display='';
+    clearTimeout(n._t); n._t=setTimeout(()=>{ n.style.display='none'; }, 7000);
+  }
+  // `row` - the one row inside the panel the link was about (data-row).
+  function goSection(id, row){
+    const t0=Date.now(), seq=++_goSeq;
+    const rowIn=e=>row ? [...e.querySelectorAll('[data-row]')].find(x=>x.dataset.row===row) : null;
+    let seenAt=0;
     (function look(){
+      if(seq!==_goSeq) return;
       const e=document.getElementById(id);
       if(e && e.offsetParent!==null && (e.innerText||'').trim().length){
+        seenAt=seenAt||Date.now();       // the row may be painted a moment after its panel
+        if(row && !rowIn(e) && Date.now()-seenAt<4000){ setTimeout(look, 250); return; }
+        if(row && !rowIn(e)) goNote('That one is no longer listed here - it has been dealt with.');
+        // Asked for again each time: these panels repaint themselves, and the
+        // element found a second ago may not be on the page any more.
+        const target=()=>{ const p=document.getElementById(id); return (p && rowIn(p)) || p; };
         // CLEAR OF THE HEADER. It is sticky, and taller when a narrow window
-        // wraps it - 150 to 200 px - so it is measured, not assumed.
-        const hdr=document.querySelector('header');
-        const top0=Math.round((hdr?hdr.getBoundingClientRect().bottom:150)+14);
-        e.style.scrollMarginTop=top0+'px';
-        e.scrollIntoView({behavior:'smooth', block:'start'});
-        e.style.transition='box-shadow .4s';
-        e.style.boxShadow='0 0 0 2px var(--acc,#58a6ff)';
-        e.style.borderRadius=e.style.borderRadius||'8px';
+        // wraps it - 150 to 260 px - so it is measured, not assumed.
+        const put=first=>{ const x=target(); if(!x) return;
+          const hdr=document.querySelector('header');
+          // ON A PHONE IT SCROLLS AWAY with the page; measured then, its bottom
+          // is thousands of pixels above the screen and so was the target.
+          const pinned=hdr && /sticky|fixed/.test(getComputedStyle(hdr).position);
+          const top0=Math.round((pinned?Math.max(0,hdr.getBoundingClientRect().bottom):0)+14);
+          const t=x.getBoundingClientRect().top;
+          if(first || t<top0-40 || t>top0+160){ x.style.scrollMarginTop=top0+'px';
+            x.scrollIntoView({block:'start', inline:'nearest'}); } };
+        put(true);
         // AND KEPT THERE WHILE THE PAGE SETTLES. Panels above this one paint
-        // after it - on Subtitles for several seconds - and push it two
-        // thousand pixels down. For ten seconds it is put back under the
-        // header whenever it drifts, and the moment you scroll, click or press
-        // a key it lets go, so it never fights you for the page.
-        let held=true;
+        // after it and push it down. For ten seconds it is put back under the
+        // header whenever it drifts, and the moment you scroll, tap or press
+        // a key it lets go.
+        let held=true, marked=null;
         const letGo=()=>{ held=false; };
         for(const ev of ['wheel','touchstart','keydown','mousedown'])
           window.addEventListener(ev, letGo, {once:true, passive:true});
         const t1=Date.now();
         (function hold(){
-          if(!held || Date.now()-t1>10000) return;
-          const t=e.getBoundingClientRect().top;
-          if(t<top0-40 || t>top0+160) e.scrollIntoView({block:'start'});
-          setTimeout(hold, 350);
+          const age=Date.now()-t1, x=target();
+          if(marked && (marked!==x || age>3600)){ marked.style.outline=''; marked=null; }
+          if(x && age<=3600 && !marked){ marked=x; x.style.outline='2px solid var(--acc,#58a6ff)'; x.style.outlineOffset='-1px'; }
+          if(seq!==_goSeq || age>10000){ if(marked) marked.style.outline=''; return; }
+          if(held) put(false);
+          if(held || marked) setTimeout(hold, 350);
         })();
-        setTimeout(()=>{ e.style.boxShadow=''; }, 3200);
         return;
       }
       // Up to thirty seconds: right after a restart a panel can take that long.
       if(Date.now()-t0<30000) setTimeout(look, 300);
+      else goNote('The panel this link points at did not load. Try again, or open it from the menu.');
     })();
   }
   window._goSection = goSection;
   function go(key, push){
-    let sec='';
+    let sec='', row='';
+    if(key.indexOf('~')>=0){ row=key.slice(key.indexOf('~')+1); key=key.slice(0, key.indexOf('~'));
+      try{ row=decodeURIComponent(row); }catch(_){ } }
     if(key.indexOf('@')>=0){ sec=key.slice(key.indexOf('@')+1); key=key.slice(0, key.indexOf('@')); }
-    if(VALID.indexOf(key) < 0) key = KEYS[0];
+    if(VALID.indexOf(key) < 0){ if(key) goNote('There is no settings page called "'+key+'" - showing the first one.'); key = KEYS[0]; }
     wtab(key);                 // which calls lit() on the way through
     if(push || sec) lit(key);
-    if(sec) goSection(sec);
+    if(sec) goSection(sec, row);
   }
   // The URL is the point of the exercise: /settings#arrs survives a refresh,
   // can be bookmarked, and can be linked to from anywhere.

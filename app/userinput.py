@@ -22,7 +22,7 @@ import time
 
 _CACHE: dict = {"at": 0.0, "rows": None}
 _LOCK = threading.Lock()
-TTL_S = 60.0     # findings() is ~1 s; the panels poll it themselves, so once a minute here
+TTL_S = 30.0     # findings() is ~1 s; built on a thread, and only while a page asks
 
 
 def _subtitle_input() -> dict | None:
@@ -107,7 +107,7 @@ def _bitrate_cuts() -> dict | None:
         if x.get("state") not in ("open", "none"):
             continue
         try:
-            rec = bitcut.explain(x).get("rec")
+            rec = bitcut.explain(x, ask=False).get("rec")
         except Exception:                                        # noqa: BLE001
             rec = ""
         if auto and x.get("state") == "open" and rec == "fetch" and not x.get("auto_tried"):
@@ -147,20 +147,21 @@ def _tvdb_left() -> dict | None:
     if not left:
         return None
     return {"what": "tvdb re-ids", "n": len(left), "note": "series TheTVDB re-added, left for you",
-            "goto": "/settings#arrs@job-tvdb_fix",
+            "goto": "/settings#meta@job-tvdb_fix",
             "items": [{"title": r.get("title") or "", "detail": (r.get("why") or "")[:140]} for r in left[:6]]}
 
 
 def _download_leftovers() -> dict | None:
     """Folders left in the completed-download folder with video still in them."""
     from . import dlleft
-    rows = dlleft.STATE.get("listed") or []
+    rows = dlleft.still_there()
     if not rows:
         return None
     return {"what": "download leftovers", "n": len(rows),
-            "note": f"{len(rows)} left in the download folder with video in them",
+            "note": f"{len(rows)} left in the download folder",
             "goto": "/settings#janitor@dlBox",
-            "items": [{"title": r["name"], "detail": f"{r['n_videos']} video(s), "
+            "items": [{"title": r["name"], "row": r["path"],
+                       "detail": (f"{r['n_videos']} video(s), " if r["n_videos"] else "no video in it, ") +
                        f"{round(r['size'] / 1e9, 1)} GB, {round(r['age_h'])} h old"} for r in rows[:6]]}
 
 
@@ -184,7 +185,7 @@ def _same_episodes() -> dict | None:
     return {"what": "same episode twice", "n": len(rows),
             "note": f"{len(rows)} with the same sound as the episode next to it",
             "goto": "/settings#janitor@samBox",
-            "items": [{"title": r["title"], "detail": r["why"]} for r in rows[:6]]}
+            "items": [{"title": r["title"], "detail": r["why"], "row": r["file_id"]} for r in rows[:6]]}
 
 
 SOURCES = (_same_episodes, _subtitle_input, _raws, _audio_questions, _rules_gap, _bitrate_cuts,

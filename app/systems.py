@@ -244,7 +244,7 @@ def running() -> dict:
         ins = _stt.INSPECT_STATE or {}
         if ins.get("running"):
             out.append(_one("subtitletitle:read", "Subtitle kinds · reading tracks",
-                            "/settings#subs", True, now=ins.get("now") or "",
+                            "/settings#subtitletitle", True, now=ins.get("now") or "",
                             done=ins.get("done") or 0,
                             total=ins.get("total") or 0,
                             note="looking at where the lines actually are",
@@ -259,7 +259,7 @@ def running() -> dict:
         mk = hardsub.MARK_STATE or {}
         if mk.get("running"):
             out.append(_one("hardsub:mark", "Marking burned-in subtitles",
-                            "/settings#subs", True, now=mk.get("now") or "",
+                            "/settings#hardsub", True, now=mk.get("now") or "",
                             done=mk.get("done") or 0, total=mk.get("total") or 0,
                             note="adding the blank marker track",
                             since=mk.get("t0") or 0.0))

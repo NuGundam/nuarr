@@ -57,6 +57,10 @@ PROWLARR_CONFIG = r"C:\ProgramData\Prowlarr\config.xml"
 DOCKER_PIPE = r"\\.\pipe\dockerDesktopLinuxEngine"
 DOCKER_TASK = "Docker Desktop"          # scheduled task, interactive session
 DISABLE_AFTER_DAYS = 3.0
+SEARCH_FAILS = 3                        # this many real searches failed in a row = its search is broken
+SEARCH_OFF_FAILS = 6                    # and at least this many, over DISABLE_AFTER_DAYS, before switching it off
+SEARCH_PROBE_S = 3600.0                 # a broken one is tried with a real search this often
+CF_RETRY_S = 86400.0                    # the Cloudflare proxy is offered to an indexer once a day
 RETEST_EVERY_S = 86400.0
 DOCKER_COOLDOWN_S = 3600.0              # one Docker start an hour, at most
 CONTAINER_COOLDOWN_S = 1800.0
@@ -577,6 +581,14 @@ async def check(act: bool | None = None) -> dict:
                 await _retest_arrs(back)
                 for name in back:
                     failing.pop(name, None)
+        # 5a. DO ITS SEARCHES WORK, whatever its test says - see _check_searches
+        broken = STATE.get("search_broken") or {}
+        if proxies_fine and not updating:
+            try:
+                broken = await _check_searches(mem, idx, act)
+            except Exception as e:                       # noqa: BLE001
+                joblog.log(f"services nurse: could not read how searches went: {type(e).__name__}", "warn", system="nurse")
+            STATE["search_broken"] = broken
         # 5b. STALE MARKS ON THE ARRS. Prowlarr may have cleared an indexer
         # (the proxy was fixed by a person, or came back by itself) while
         # Sonarr and Radarr still hold "unavailable for more than 6 hours"
@@ -590,7 +602,7 @@ async def check(act: bool | None = None) -> dict:
                         if "Indexer" in str(h.get("type") or ""):
                             for n in re.findall(r"([^,:]+?)\s*\(Prowlarr\)", h.get("message") or ""):
                                 n = n.strip()
-                                if n and n not in failing:
+                                if n and n not in failing and n not in broken:
                                     stale.add(n)
                 if stale:
                     STATE["stage"] = "clearing stale marks on the arrs"
@@ -620,6 +632,27 @@ async def check(act: bool | None = None) -> dict:
                     findings.append({"what": f"indexer {name} is failing ({days * 24:.0f} h so far)",
                                      "detail": f"Prowlarr retries it until {r['till'][:16].replace('T', ' ')}; switched off by the nurse after {DISABLE_AFTER_DAYS:g} days",
                                      "fix": "", "level": "info"})
+            for name, b in list(broken.items()):
+                if name in failing:
+                    continue                             # already counted above
+                days = (now - float(b["since"])) / 86400
+                m = mem["indexers"][name]
+                f = {"what": f"indexer {name}: {b['why']}", "level": "info", "fix": "",
+                     "detail": f"{b['fails']} searches in a row failed over {days * 24:.0f} h; "
+                               f"searched again every hour, switched off after {DISABLE_AFTER_DAYS:g} days"}
+                findings.append(f)
+                if days >= DISABLE_AFTER_DAYS and b["fails"] >= SEARCH_OFF_FAILS:
+                    f.update(level="warn", fix="switch it off in Prowlarr and search it daily")
+                    i = next((x for x in idx if x["name"] == name), None)
+                    if act and i and await asyncio.to_thread(_enable, i, False):
+                        i["enable"] = False
+                        m.update(off_by_nurse=now, last_test=now, off_why="search", search_query=b["query"])
+                        f["fixed"] = True
+                        broken.pop(name, None)
+                        _act(f"switched {name} off in Prowlarr: no search has worked for {days:.1f} days; "
+                             "it is searched daily and comes back by itself")
+                        await _notify("nuarr switched an indexer off",
+                                      f"<b>{name}</b>: no search has worked for {days:.1f} days. Off in Prowlarr; tried daily.")
         # 7. THE ONES THE NURSE SWITCHED OFF: a test a day, back on when it passes
         for name, m in mem["indexers"].items():
             if not m.get("off_by_nurse"):
@@ -634,9 +667,19 @@ async def check(act: bool | None = None) -> dict:
             if now - float(m.get("last_test") or 0) >= RETEST_EVERY_S:
                 m["last_test"] = now
                 STATE["stage"] = f"daily test of {name}"
-                if await asyncio.to_thread(_test_indexer, i):
-                    if await asyncio.to_thread(_enable, i, True):
+                good = await asyncio.to_thread(_test_indexer, i)
+                by_search = m.get("off_why") == "search"
+                if good and by_search:
+                    # its test always passed; only a search says anything, and
+                    # Prowlarr searches an indexer only while it is on
+                    good = (await asyncio.to_thread(_enable, i, True)
+                            and await asyncio.to_thread(_probe_search, i, m.get("search_query") or ""))
+                    if not good:
+                        await asyncio.to_thread(_enable, i, False)
+                if good:
+                    if by_search or await asyncio.to_thread(_enable, i, True):
                         m["off_by_nurse"] = 0
+                        m.pop("off_why", None)
                         m["down_s"] = float(m.get("down_s") or 0) + max(0.0, now - float(m.get("down_since") or now))
                         m["down_since"] = 0
                         m["last_ok"] = now
@@ -726,6 +769,145 @@ def _test_indexer(i: dict) -> bool:
         return True
     except Exception:                                    # noqa: BLE001
         return False
+
+
+# ---- THE SEARCH, NOT THE TEST (2026-12-18) -----------------------------------
+# "Indexers unavailable for more than 6 hours: TorrentDownload" came back every
+# half hour, each time after nuarr logged "working again". Prowlarr's Test asks
+# a tracker for its latest releases, and that page answered; every real SEARCH
+# was refused by Cloudflare - 12 of 12 in a day, with 15 of 15 feed reads fine.
+# So an indexer is judged by what its searches did, from Prowlarr's own history.
+def _search_streak(i: dict) -> dict:
+    """The searches that failed in a row, newest first, up to the last one that worked."""
+    recs = (_api("/history?page=1&pageSize=40&sortKey=date&sortDirection=descending"
+                 f"&indexerIds={int(i['id'])}&eventType=2") or {}).get("records") or []
+    bad = []
+    for r in recs:
+        if r.get("successful"):
+            break
+        bad.append(r)
+    return {"fails": len(bad), "since": _ts(bad[-1].get("date")) if bad else 0.0,
+            "last": _ts(bad[0].get("date")) if bad else 0.0,
+            "query": next((str((r.get("data") or {}).get("query") or "") for r in bad
+                           if (r.get("data") or {}).get("query")), "")}
+
+
+def _cloudflare_blocked() -> set:
+    """Names of indexers Prowlarr's log says Cloudflare turned away in the last day."""
+    out = set()
+    for x in (_api("/log?page=1&pageSize=200&sortKey=time&sortDirection=descending&level=error") or {}).get("records") or []:
+        if time.time() - _ts(x.get("time")) > 86400:
+            break
+        m = re.search(r"cloudflare[^\[]*\[([^\]]+)\]", x.get("message") or "", re.I)
+        if m:
+            out.add(m.group(1).strip())
+    return out
+
+
+def _probe_search(i: dict, query: str):
+    """One real search. True / False from Prowlarr's record of it; None when it made none."""
+    import urllib.parse
+    t0 = time.time() - 2
+    q = query or "the"
+    try:
+        _api("/search?" + urllib.parse.urlencode({"query": q, "indexerIds": int(i["id"]), "type": "search"}), timeout=150)
+    except Exception:                                    # noqa: BLE001
+        pass
+    recs = (_api("/history?page=1&pageSize=5&sortKey=date&sortDirection=descending"
+                 f"&indexerIds={int(i['id'])}&eventType=2") or {}).get("records") or []
+    for r in recs:
+        if _ts(r.get("date")) >= t0 and str((r.get("data") or {}).get("query") or "") == q:
+            return bool(r.get("successful"))
+    return None
+
+
+def _set_tags(i: dict, tags: list) -> bool:
+    try:
+        _api(f"/indexer/{i['id']}?forceSave=true", "PUT", dict(i, tags=sorted(set(tags))), timeout=120)
+        return True
+    except Exception as e:                               # noqa: BLE001
+        joblog.log(f"services nurse: could not change the tags of {i.get('name')}: {type(e).__name__}", "warn", system="nurse")
+        return False
+
+
+async def _check_searches(mem: dict, idx: list, act: bool) -> dict:
+    """Which enabled indexers refuse every search, and what can be done about
+    it. -> {name: {fails, since, why}} for the ones still broken afterwards."""
+    STATE["stage"] = "reading how searches went"
+    now = time.time()
+    broken: dict = {}
+    for i in idx:
+        if not i.get("enable"):
+            continue
+        m = mem["indexers"].setdefault(i["name"], {"outages": 0, "down_s": 0.0, "first_seen": now})
+        s = await asyncio.to_thread(_search_streak, i)
+        if s["fails"] < SEARCH_FAILS or now - s["last"] > 3 * 86400:
+            m.pop("search_since", None)
+            m.pop("search_why", None)
+            continue
+        # the history read is 40 long: the start of a longer streak is remembered
+        m["search_since"] = min(float(m.get("search_since") or s["since"]), s["since"])
+        broken[i["name"]] = {**s, "since": m["search_since"], "why": m.get("search_why") or ""}
+    if not broken:
+        return broken
+    cf = await asyncio.to_thread(_cloudflare_blocked)
+    proxy = next((p for p in STATE.get("proxies") or [] if p.get("up") and p.get("tags")
+                  and "flaresolverr" in str(p.get("impl") or "").lower()), None)
+    for i in idx:
+        b = broken.get(i["name"])
+        if not b:
+            continue
+        m = mem["indexers"][i["name"]]
+        blocked = i["name"] in cf
+        routed = bool(proxy and set(proxy["tags"]) & set(i.get("tags") or []))
+        b["why"] = m["search_why"] = ("Cloudflare refuses its searches" if blocked else "every search fails")
+        if not act:
+            continue
+        if blocked and proxy and not routed and now - float(m.get("cf_tried") or 0) >= CF_RETRY_S:
+            # NOT SENT THROUGH THE PROXY AT ALL: tag it, search once, and take
+            # the tag off again if that changed nothing.
+            STATE["stage"] = f"sending {i['name']} through {proxy['name']}"
+            m["cf_tried"] = m["search_tried"] = time.time()
+            old = list(i.get("tags") or [])
+            if await asyncio.to_thread(_set_tags, i, old + list(proxy["tags"])):
+                ok = await asyncio.to_thread(_probe_search, i, b["query"])
+                if ok:
+                    i["tags"] = sorted(set(old + list(proxy["tags"])))
+                    m["proxied_by_nurse"] = time.time()
+                    b["fixed"] = True
+                    _act(f"{i['name']}: Cloudflare was refusing its searches - now sent through {proxy['name']}, and a real search answers")
+                else:
+                    put_back = await asyncio.to_thread(_set_tags, i, old)
+                    _act(f"{i['name']}: tried through {proxy['name']}, its search "
+                         + ("still fails" if ok is False else "could not be tested")
+                         + (" - put back as it was" if put_back else " - and the tag could not be taken off again"), ok=False)
+        elif now - float(m.get("search_tried") or 0) >= SEARCH_PROBE_S:
+            STATE["stage"] = f"searching {i['name']}"
+            m["search_tried"] = time.time()
+            if await asyncio.to_thread(_probe_search, i, b["query"]):
+                b["fixed"] = True
+                _act(f"{i['name']} answers searches again")
+        if b.get("fixed"):
+            m.pop("search_since", None)
+            m.pop("search_why", None)
+    back = [n for n, b in broken.items() if b.get("fixed")]
+    if back:
+        await _retest_arrs(back)
+    return {n: b for n, b in broken.items() if not b.get("fixed")}
+
+
+def why_down(name: str) -> str:
+    """What is known about an indexer an arr complains of, for the Attention panel."""
+    b = (STATE.get("search_broken") or {}).get(name)
+    if not b:
+        return ""
+    if mode() != "auto":
+        return f"{b['why']} ({b['fails']} in a row). The services nurse is on manual, so nothing is being done about it."
+    m = (STATE.get("indexers") or {}).get(name) or {}
+    nxt = max(0, int((float(m.get("search_tried") or 0) + SEARCH_PROBE_S - time.time()) / 60))
+    off = max(0.0, DISABLE_AFTER_DAYS - (time.time() - float(b["since"])) / 86400)
+    return (f"{b['why']} ({b['fails']} in a row). nuarr searches it again in about {nxt} min, and "
+            f"switches it off if it stays this way for {off:.1f} more days.")
 
 
 def _enable(i: dict, on: bool) -> bool:

@@ -2087,7 +2087,7 @@ def attention() -> dict | None:
         return None
     return {"what": "subtitle titles", "n": len(rows),
             "note": "a subtitle track is labelled as something it is not",
-            "goto": "/settings#subs"}
+            "goto": "/settings#subtitletitle"}
 
 
 def progress() -> dict:

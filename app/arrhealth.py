@@ -117,27 +117,41 @@ async def _one(cfg) -> dict:
         row["error"] = f"{type(e).__name__}"
         return row
     try:
-        for h in (await c._get("/health") or []):
-            kind = str(h.get("type") or "").lower()
-            if kind == "ok":
-                continue
-            row["health"].append({
-                "type": h.get("type"),
-                "level": _LEVEL.get(kind, "warn"),
-                "source": h.get("source"),
-                "message": (h.get("message") or "")[:200],
-                "url": h.get("wikiUrl") or "",
-            })
+        row["health"] = _health_rows(await c._get("/health"))
     except Exception:                                    # noqa: BLE001
         pass
-    if any(str(h.get("source") or "").startswith("IndexerStatusCheck") or
-           str(h.get("source") or "").startswith("IndexerLongTermStatusCheck")
-           for h in row["health"]):
-        if await _retest_indexers(cfg.name, c, row["health"]):
-            row["health"] = [h for h in row["health"]
-                             if not str(h.get("source") or "").startswith("Indexer")
-                             or "StatusCheck" not in str(h.get("source") or "")]
+    if any(_is_indexer_down(h) for h in row["health"]):
+        after = await _retest_indexers(cfg.name, c, row["health"])
+        if after is not None:
+            row["health"] = after
     return row
+
+
+def _health_rows(raw) -> list:
+    out = []
+    for h in raw or []:
+        kind = str(h.get("type") or "").lower()
+        if kind == "ok":
+            continue
+        out.append({"type": h.get("type"), "level": _LEVEL.get(kind, "warn"),
+                    "source": h.get("source"), "message": (h.get("message") or "")[:200],
+                    "url": h.get("wikiUrl") or ""})
+    return out
+
+
+def _is_indexer_down(h: dict) -> bool:
+    return str(h.get("source") or "").startswith(("IndexerStatusCheck", "IndexerLongTermStatusCheck"))
+
+
+def indexer_names(h: dict) -> list:
+    """The indexers one warning names, as the arr calls them."""
+    import re as _re
+    m = _re.search(r":\s*(.+)$", h.get("message") or "")
+    return [n.strip() for n in m.group(1).split(",") if n.strip()] if m and _is_indexer_down(h) else []
+
+
+def _plain(name: str) -> str:
+    return name.replace("(Prowlarr)", "").strip()
 
 
 # ---- AN INDEXER THAT IS BACK -------------------------------------------------
@@ -153,33 +167,71 @@ RETEST_S = 1800.0
 _RETEST_AT: dict = {}
 
 
-async def _retest_indexers(arr: str, c, health: list) -> bool:
-    import re as _re
+async def _retest_indexers(arr: str, c, health: list) -> list | None:
+    """Test what the warnings name, have the arr look again, and return what it
+    says THEN. None = nothing was settled, the warnings stand.
+
+    THE ARR HAS THE LAST WORD (2026-12-18). This used to drop the warning from
+    nuarr's own copy the moment the tests passed and log "working again". The
+    test only reads an indexer's feed; TorrentDownload's answered while every
+    search failed, so the warning vanished and came back every half hour. Now
+    the arr's health is read again, and one whose searches are known to fail is
+    not re-tested here at all - the services nurse works on that (svcnurse)."""
+    from . import svcnurse
     if time.time() - _RETEST_AT.get(arr, 0.0) < RETEST_S:
-        return False
-    _RETEST_AT[arr] = time.time()
-    names: set = set()
-    for h in health:
-        if "StatusCheck" in str(h.get("source") or ""):
-            m = _re.search(r":\s*(.+)$", h.get("message") or "")
-            if m:
-                names |= {n.strip() for n in m.group(1).split(",") if n.strip()}
+        return None
+    broken = svcnurse.STATE.get("search_broken") or {}
+    names = {n for h in health for n in indexer_names(h) if _plain(n) not in broken}
     if not names:
-        return False
+        return None
+    _RETEST_AT[arr] = time.time()
+    good, bad = [], []
     try:
         idx = [i for i in (await c._get("/indexer") or []) if i.get("name") in names]
-        if not idx:
-            return False
-        for i in idx:
-            await c._post("/indexer/test", i)        # raises on a failing test
-        await c._post("/command", {"name": "CheckHealth"})
+    except Exception:                                    # noqa: BLE001
+        return None
+    for i in idx:                                        # one that fails does not stop the rest
+        try:
+            await c._post("/indexer/test", i)            # raises on a failing test
+            good.append(i["name"])
+        except Exception:                                # noqa: BLE001
+            bad.append(i["name"])
+    if bad:
+        joblog.log(f"{arr}: re-tested {', '.join(sorted(bad))} - still failing", "info", system="arrhealth")
+    if not good:
+        return None
+    try:
+        cmd = await c._post("/command", {"name": "CheckHealth"})
+        for _ in range(20):                              # it runs in the arr's own queue
+            if str(cmd.get("status") or "").lower() in ("completed", "failed", "aborted", "cancelled"):
+                break
+            await asyncio.sleep(1)
+            cmd = await c._get(f"/command/{cmd['id']}")
+        after = _health_rows(await c._get("/health"))
     except Exception as e:                               # noqa: BLE001
-        joblog.log(f"{arr}: re-tested {', '.join(sorted(names))} - still failing "
+        joblog.log(f"{arr}: re-tested {', '.join(sorted(good))} but could not re-read its health "
                    f"({type(e).__name__})", "info", system="arrhealth")
-        return False
-    joblog.log(f"{arr}: {', '.join(sorted(names))} working again - re-tested and "
-               "asked the arr to re-check its health", "ok", system="arrhealth")
-    return True
+        return None
+    left = {n for h in after for n in indexer_names(h)}
+    back, held = sorted(set(good) - left), sorted(set(good) & left)
+    if back:
+        joblog.log(f"{arr}: {', '.join(back)} working again - re-tested, and {arr} no longer reports it",
+                   "ok", system="arrhealth")
+    if held:
+        joblog.log(f"{arr}: {', '.join(held)} passes its test but {arr} still reports it as down", "info", system="arrhealth")
+    return after
+
+
+_RECHECK = asyncio.Lock()
+
+
+async def recheck() -> dict:
+    """A person pressed Recheck: look for the cause, repair it, ask the arrs again."""
+    from . import svcnurse
+    async with _RECHECK:
+        await svcnurse.check()
+        _RETEST_AT.clear()
+        return await refresh()
 
 
 async def refresh() -> dict:
@@ -253,6 +305,7 @@ def warnings_list(limit: int = 50) -> list[dict]:
                 "source": h.get("source") or "",
                 "message": h.get("message") or "",
                 "url": h.get("url") or "",
+                "indexers": [_plain(n) for n in indexer_names(h)],
             })
         # AN ARR THAT DOES NOT ANSWER IS THE LOUDEST WARNING OF ALL, and it
         # was never counted: _one() returns early on a connection failure, so

@@ -136,6 +136,16 @@ def _measure(path: str) -> dict:
     return {"size": size, "big": big, "videos": vids}
 
 
+def still_there() -> list:
+    """The listed leftovers that are still on disk. A folder imported, moved or
+    deleted since the last look leaves the list now, not at the next pass."""
+    rows = STATE.get("listed") or []
+    live = [r for r in rows if os.path.exists(r["path"])]
+    if len(live) != len(rows):
+        STATE["listed"] = live
+    return live
+
+
 def scan() -> dict:
     """Find leftovers; recycle the empty ones; list the rest. Runs on a thread."""
     from . import fileops, joblog
