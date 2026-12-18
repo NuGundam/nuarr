@@ -6944,6 +6944,16 @@ async def _transcode(w: Worker, probe_data: dict) -> None:
             joblog.log(line, lvl if lvl != "debug" else "info", job.id)
         # The most specific line ffmpeg produced, next to nuarr's reading of
         # the exit code, so the stored error is self-explanatory.
+        # THE GPU ENCODER FAULTING IS NOT THE FILE (2026-12-18). Four Detective
+        # Conan encodes died mid-way with "[hevc_nvenc] Failed locking bitstream
+        # buffer: invalid param", three in the same minute; the exit code read
+        # "invalid argument (ffmpeg rejected the command nuarr built)" and the
+        # Errors tile refused to guess. Named here so refetch calls it transient
+        # and errorretry tries again.
+        gpu = next((l for l in tail if re.search(r"failed locking bitstream|nvenc.*(invalid param|"
+                                                    r"out of memory|device lost)|cuda_error", l, re.I)), "")
+        if gpu:
+            raise RuntimeError(_ffmpeg_exit(rc) + f" — the GPU encoder faulted mid-encode ({gpu[:160]})")
         why = next((l for l in reversed(tail)
                     if "not supported" in l.lower()
                     or "could not" in l.lower()

@@ -69,6 +69,8 @@ _TRANSIENT = [
     (r"free on the cache", "the cache was full - it is swept and the "
                            "file retried once there is room"),
     (r"\bdisk i/?o error\b", "a disk read faltered"),
+    (r"gpu encoder faulted|failed locking bitstream",
+     "the GPU encoder faulted for a moment - nothing is wrong with the file"),
     (r"temporarily unavailable|resource busy|try again",
      "something was busy for a moment"),
     (r"the network (path|name) .*not found|network path was not found|"
