@@ -1929,6 +1929,38 @@ def _verify_missing_sync(arr_files, status, on_disk=None) -> dict:
             if row:
                 truly.append(row["id"])
 
+        # 3. rows that still carry an arr file id the arr no longer has, with
+        #    the file still on disk -> a leftover, and it has to read as one.
+        #
+        # Steps 1 and 2 cover a row gone missing and a record with no file.
+        # Nothing covered the third case: the arr dropped its record (an
+        # upgrade, or a restore that did not hold) and the file stayed. The
+        # row kept its old id for good, so Demon City Shinjuku's 11 GB
+        # "[Unknown]" copy and Jin-Roh's sat beside the tracked copy for weeks
+        # while "unmanaged files" counted none (2026-12-19).
+        #
+        # ONLY ON A COMPLETE ANSWER from that arr: a fetch that skipped
+        # unchanged series was filled in from these same rows, so it cannot
+        # contradict them. And never in bulk - an arr that suddenly disowns
+        # dozens of files is an arr to distrust, not to obey.
+        full_ok = {name for name, st in status.items()
+                   if (st or {}).get("ok") and not (st or {}).get("skipped_parents")}
+        have_arr = {a.arr_name for a in arr_files}
+        unlinked = [r["id"] for r in rows
+                    if r["state"] != "missing" and r["arr_file_id"] is not None
+                    and r["arr_name"] in full_ok and r["arr_name"] in have_arr
+                    and (r["arr_name"], r["arr_file_id"]) not in live_ids
+                    and r["path"] and os.path.exists(r["path"])]
+        unlinked_held = 0
+        if len(unlinked) > 25:
+            unlinked_held, unlinked = len(unlinked), []
+        if unlinked:
+            qs = ",".join("?" * len(unlinked))
+            cur.execute(f"UPDATE files SET arr_file_id=NULL, state_reason="
+                        f"'the arr no longer has a record for this file - a leftover "
+                        f"beside the copy it tracks', updated_at=? WHERE id IN ({qs})",
+                        [now] + unlinked)
+
         if dropped:
             qs = ",".join("?" * len(dropped))
             cur.execute(f"DELETE FROM files WHERE id IN ({qs})", dropped)
@@ -1954,6 +1986,7 @@ def _verify_missing_sync(arr_files, status, on_disk=None) -> dict:
 
     return {"arr_files": len(arr_files), "stale_rows_removed": len(dropped),
             "reappeared": len(restored), "really_missing": len(truly),
+            "unlinked": len(unlinked), "unlinked_held": unlinked_held,
             # Observable rather than inferred: this is the number that used to
             # be len(arr_files) and is what made the phase's cost swing between
             # 26 s and 772 s depending on how busy the spindles were.
