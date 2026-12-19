@@ -1199,6 +1199,8 @@ async def scan(full: bool = True, probe_orphans: bool = True,
 
                 prev = by_arr.get((af.arr_name, af.file_id))
                 if prev is None:
+                    if getattr(af, "reused", False):
+                        continue     # its row went since - nothing to insert
                     inserts.append((
                         af.arr_name, af.file_id, af.parent_id, None, af.path, lib,
                         af.title, af.season, af.episode, size, mtime, disk,
@@ -1783,6 +1785,11 @@ def _reconstruct_skipped(arr_files: list, status: dict) -> list:
                         title=r["title"] or "", season=r["season"],
                         episode=r["episode"], size=r["size"] or 0,
                         quality=None))
+                    # OUR OWN ROW, NOT THE ARR'S WORD. If the row loses its id
+                    # while this list is in use, the list must not give it
+                    # back: Black Clover S00E27 was re-linked to a record
+                    # Sonarr had dropped, twice in one day (2026-12-19).
+                    arr_files[-1].reused = True
                     have.add(key)
                     added += 1
     if added:
@@ -2073,6 +2080,8 @@ def _verify_unmanaged_sync(arr_files, status) -> dict:
         for r in rows:
             p = pathmap._norm(r["path"] or "")
             hit = by_path.get(p)
+            if hit and getattr(hit, "reused", False):
+                continue       # a copy of this row's former self, not evidence
             if hit:
                 # ADOPT it - the arr does track this file, we simply had not
                 # linked the row. Leaving it as an orphan would invite deleting

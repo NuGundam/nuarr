@@ -79,6 +79,9 @@ class ArrFile:
     # anything constructing an ArrFile, but no longer populated - see
     # _sonarr_files / _radarr_files.
     media_info: dict | None = field(default=None)
+    # True when rebuilt from nuarr's own row for an unchanged series, so not
+    # evidence of what the arr holds - see scanner._reconstruct_skipped
+    reused: bool = False
 
 
 def _series_sig(s: dict) -> str:
