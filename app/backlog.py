@@ -115,11 +115,29 @@ def _gather() -> list[dict]:
         return _DUB["n"]
     add("dub", "Subtitle maker (dub / CC)", _dub, goto="/settings#subai")
 
+    sq = jobs.get("subtiming", 0)
+
     def _st():
         from . import subtiming
         n = subtiming._WAIT["n"]
-        return None if n < 0 else n
-    add("subtiming", "Subtitle timing", _st, goto="/settings#subai")
+        # ITS OWN JOBS COUNT TOO (Erik, 2026-12-18: "I see sub timing going
+        # but the drop down say done"). _WAIT is only the files never checked;
+        # a re-check queued after a track was made again is work left as well,
+        # and it sat on a separate "subtiming jobs" line under a "done" row.
+        # max, not the sum: a fresh count of _WAIT includes the files whose
+        # check is already queued, and queueing takes them off it again.
+        return (sq or None) if n < 0 else max(n, sq)
+    add("subtiming", "Subtitle timing", _st,
+        f"files \u00b7 {sq} in its queue" if sq else "files", "/settings#subai")
+
+    # THE RETIME LIST (submake_redo): tracks nuarr made that are owed new
+    # times. Its files go through the maker's queue a few at a time, so the
+    # list itself was counted nowhere.
+    def _redo():
+        from . import submake_redo
+        d = submake_redo.status()
+        return int(d.get("waiting") or 0) + len(d.get("queued") or [])
+    add("retime", "Subtitle retiming (made tracks)", _redo, goto="/settings#subai")
 
     def _same():
         from . import samecheck
@@ -142,7 +160,7 @@ def _gather() -> list[dict]:
     add("hevc", "HEVC conversion", _hevc)
 
     for k, v in sorted(jobs.items()):
-        if k not in ("transcode", "submake", "decode") and v:
+        if k not in ("transcode", "submake", "decode", "subtiming") and v:
             rows.append({"key": "job:" + k, "name": f"{k} jobs", "n": v, "unit": "jobs", "goto": ""})
     return rows
 
