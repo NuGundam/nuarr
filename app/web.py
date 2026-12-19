@@ -6663,6 +6663,9 @@ def _health_build():
             "plex": "Plex", "tmdisk": "Task manager · disks",
             "indexers": "Prowlarr & indexers", "meta": "Metadata"}
 
+    DRILL = {"unmanaged": {"unmanaged": 1, "t": "Unmanaged files over the size floor"},
+             "missing": {"state": "missing", "t": "Missing from disk"}}
+
     # key -> (what fixes it, the sentence explaining why the others do not)
     REMEDY = {
         "arrsync": ("fix in place",
@@ -6760,7 +6763,13 @@ def _health_build():
                        "remedy_why": rem[1] if rem else "",
                        "key": key, "label": label, "goto": goto,
                        "n": int(n or 0), "note": note, "mode": mode,
-                       "where": PAGE.get(goto.split("#")[0], goto),
+                       # A ROW WHOSE FINDING IS A LIST OF FILES OPENS THE LIST
+                       # (Erik, 2026-12-18: "clicking this issue bring me to
+                       # here with nothing to show"). Unmanaged and Missing
+                       # went to Libraries, which has no card for either.
+                       "drill": DRILL.get(key) if n else None,
+                       "where": ("the files" if (n and key in DRILL)
+                                 else PAGE.get(goto.split("#")[0], goto)),
                        # WHAT GOVERNS THIS ROW, in the same slot on every row.
                        # Five rows carried an auto/manual pill and five carried
                        # nothing, which reads as five switches that failed to
@@ -36492,8 +36501,8 @@ function hlPaint(){
     <div style="display:flex;gap:10px;align-items:center;padding:7px 10px;
                 border:1px solid var(--line);border-radius:6px;margin-bottom:5px;
                 font-size:11.5px;cursor:pointer;flex-wrap:wrap;min-width:0"
-         onclick="location.hash='${esc(c.goto)}'"
-         title="open the full card">
+         onclick="${c.drill?`drill(${esc(JSON.stringify(c.drill))})`:`location.hash='${esc(c.goto)}'`}"
+         title="${c.drill?'list the files':'open the full card'}">
       <span style="width:9px;height:9px;border-radius:50%;flex:none;
         background:${c.running?'var(--acc)':(c.warn?'var(--warn)':c.fixing?'#6fb0ff':'var(--ok)')}"></span>
       <b style="flex:0 1 290px;min-width:200px">${esc(c.label)}</b>
