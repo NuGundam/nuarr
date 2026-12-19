@@ -31,7 +31,7 @@ OLLAMA = os.environ.get("NUARR_OLLAMA", "http://127.0.0.1:11434")
 MODEL_DEFAULT = "qwen3-vl:8b-instruct"
 VL_MAX_DEFAULT = 200           # cues per track it may be asked about
 DOUBT_SCORE = 0.72             # mean Paddle confidence under this is a doubt
-LOAD_GB = 6.6                  # free GPU memory needed to LOAD it (5.6 + the 1 GB margin gpubudget keeps)
+LOAD_GB = 7.5                  # free GPU memory needed to LOAD it (6.5 + the 1 GB margin gpubudget keeps)
 # Ollama unloads it after this long idle; loading again costs about 5 s.
 # 60 s, not 3 min - from the Ollama server logs 11-02..11-12: nuarr's reads come
 # in tight bursts (5,673 of 6,067 follow-ups within 5 s, 99 % within 30 s), so
@@ -119,6 +119,27 @@ def png_bytes(pic) -> bytes:
     return buf.getvalue()
 
 
+def _tell_broker() -> None:
+    """The GPU broker's watch-only question (see nugpu.py), from this process:
+    the model is about to be loaded. On a thread, answer unused - the broker
+    keeps its own record, and the lease lapses there after three minutes."""
+    if os.environ.get("NUARR_NUGPU", "1") != "1":
+        return
+
+    def go():
+        try:
+            req = urllib.request.Request(
+                os.environ.get("NUARR_NUGPU_URL", "http://127.0.0.1:8792") + "/lease",
+                data=json.dumps({"who": "nuarr", "what": "qwenvl", "pid": 0, "pid_start": 0,
+                                 "asked_gib": LOAD_GB - 1.0}).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=3).read()
+        except Exception:                                # noqa: BLE001
+            pass
+    import threading
+    threading.Thread(target=go, daemon=True).start()
+
+
 class Helper:
     """What a worker holds: the model name (empty = off), a budget, counts."""
 
@@ -154,6 +175,8 @@ class Helper:
                                      timeout=10, creationflags=0x08000000).stdout.split(",")
                 free = (float(out[1]) - float(out[0])) / 1024
                 ok = free >= LOAD_GB
+                if ok:
+                    _tell_broker()
         except Exception:                                # noqa: BLE001
             ok = True
         self._room_at, self._room_ok = now, ok

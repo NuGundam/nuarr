@@ -30,12 +30,17 @@ import urllib.request
 from . import joblog
 
 MARGIN_GB = 1.0          # kept free for encodes starting and drivers
-COST_GB = {              # measured on the A5000, model + working memory
-    "qwen": 8.5,         # Qwen2.5-7B int8_float16, CTranslate2
-    "whisper": 4.0,      # large-v3 float16
+# THE PEAK OF THE PROCESS, NOT ITS MODEL (2026-12-19). These were model sizes
+# and what Ollama says it holds; Windows' own counter (GPU Process Memory,
+# Dedicated Usage, sampled four times a second over whole runs) reads higher,
+# and a load is safe only if its highest moment fits.
+COST_GB = {              # measured on the A5000: highest moment of the process
+    "submake": 10.5,     # the Subtitle maker's worker, whole job
+    "qwen": 12.0,        # Qwen2.5-7B int8_float16, CTranslate2
+    "whisper": 5.3,      # large-v3 float16, one clip at a time
     "whisper_small": 1.2,  # the language identifier (audiolang)
     "paddle": 1.5,
-    "qwenvl": 5.6,       # qwen3-vl:8b at num_ctx 2048
+    "qwenvl": 6.5,       # qwen3-vl:8b at num_ctx 2048 (Ollama itself says 5.5)
 }
 OLLAMA = "http://127.0.0.1:11434"
 EVICTABLE_OLLAMA = ("qwen3-vl",)        # nuarr's own; the doorbell model is not ours
@@ -91,15 +96,17 @@ def _evict_ollama(who: str) -> float:
 
 
 def _evict_whisper(who: str) -> bool:
-    if who == "whisper":
+    if who == "audio language ID":       # never its own model
         return False
     try:
         from . import jobs, audiolang
         if any((getattr(w, "pool", "") or "") == "listen" for w in list(jobs.RUNNING.values())):
             return False
-        if getattr(audiolang, "_MODEL", None) is None:
+        if getattr(audiolang, "_MODEL", None) is None or getattr(audiolang, "_MODEL_DEV", "") == "cpu":
+            return False                 # nothing of it is on the card
+        # NOT WHILE IT IS BEING STARTED: its lock is held through the load.
+        if not audiolang.unload(wait=False):
             return False
-        audiolang.unload()
         _note(f"closed the idle Whisper process for {who}")
         return True
     except Exception:                                    # noqa: BLE001
@@ -112,9 +119,16 @@ def _evict_paddle(who: str) -> bool:
     try:
         from . import hardsub
         o = hardsub._OCR
-        if o.get("proc") is None or time.time() - float(o.get("at") or 0) < 30:
+        if o.get("proc") is None or o.get("on") == "cpu" or time.time() - float(o.get("at") or 0) < 30:
             return False
-        hardsub._ocr_close()
+        # A READ IN PROGRESS HOLDS THE LOCK. Its clock is set when a read ends,
+        # so one slow read looked idle and was closed under the reader.
+        if not hardsub._OCR_LOCK.acquire(blocking=False):
+            return False
+        try:
+            hardsub._ocr_close()
+        finally:
+            hardsub._OCR_LOCK.release()
         _note(f"closed the idle PaddleOCR reader for {who}")
         return True
     except Exception:                                    # noqa: BLE001
@@ -128,6 +142,17 @@ def _note(msg: str) -> None:
 
 def make_room(need_gb: float, who: str, timeout: float = 600.0, on_wait=None) -> tuple[bool, str]:
     """Block until `need_gb` is free (clearing idle holders), or `timeout`."""
+    t0 = time.time()
+    ok, why = _make_room(need_gb, who, timeout, on_wait)
+    try:                             # the broker is told, and changes nothing - see nugpu.py
+        from . import nugpu
+        nugpu.asked(who, need_gb, ok, free_gb(), time.time() - t0)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return ok, why
+
+
+def _make_room(need_gb: float, who: str, timeout: float, on_wait) -> tuple[bool, str]:
     t0, cleared = time.time(), False
     while True:
         f = free_gb()
@@ -164,6 +189,8 @@ def make_room(need_gb: float, who: str, timeout: float = 600.0, on_wait=None) ->
 
 def snapshot() -> dict:
     v = vram()
+    from . import nugpu
     return {"used": round(v[0], 1) if v else None, "total": round(v[1], 1) if v else None,
             "free": round(free_gb(), 1) if v else None, "margin": MARGIN_GB, "cost": COST_GB,
-            "waiting": STATE["waiting"], "freed": STATE["freed"][:8]}
+            "waiting": STATE["waiting"], "freed": STATE["freed"][:8],
+            "nugpu": nugpu.snapshot()}

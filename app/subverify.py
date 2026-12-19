@@ -209,7 +209,7 @@ def verify_file(file_id: int) -> dict:
         if not got:
             return {"skipped": f"{holder} has the GPU lane"}
         from . import gpubudget as _gb
-        _ok, _why = _gb.make_room(_gb.COST_GB.get("whisper_small", 1.2), "verify", 300)
+        _ok, _why = _gb.make_room(room_gb(rows[0].get("source")), "verify", 300)
         if not _ok:
             heavy.release(LANE)
             return {"skipped": f"GPU memory - {_why}"}
@@ -259,6 +259,14 @@ def _audio_lang(file_id: int) -> str:
     return m.group(0) if m else "und"
 
 
+def room_gb(source: str) -> float:
+    """What checking this kind of row needs on the card. A "raw" row only asks
+    which language is spoken (the small model); every other kind listens with
+    large-v3 - and asked for the small one's room until 2026-12-19."""
+    from . import gpubudget as _gb
+    return _gb.COST_GB["whisper_small" if str(source or "") == "raw" else "whisper"]
+
+
 def _whisper(path: str, windows: list, lang3: str, tick=None) -> list:
     """[{t, text, speech, lang}] - the worker listens at each moment."""
     from .config import DATA_DIR, NO_WINDOW
@@ -293,7 +301,10 @@ def _drain_whisper(p, heard: list, tick) -> None:
         if "stage" in d and tick:
             tick(d["stage"], float(d.get("pct") or 0))
         if "heard" in d:
-            heard = d["heard"]
+            # INTO THE CALLER'S LIST. `heard = ...` only renamed it here, so the
+            # caller always got [] and every check that listened ended in a
+            # division by zero (6 of 6, 2026-10-24 to 12-19).
+            heard[:] = d["heard"]
         if "error" in d:
             err = d["error"]
     p.wait()
@@ -623,13 +634,14 @@ def run_batch(n: int) -> dict:
         if not got:
             return {"skipped": f"{holder} has the GPU lane"}
         from . import gpubudget as _gb
-        _ok, _why = _gb.make_room(_gb.COST_GB.get("whisper_small", 1.2), "verify", 300)
+        todo = candidates(n)
+        _ok, _why = _gb.make_room(max([room_gb(r.get("source")) for r in todo] or [0]), "verify", 300)
         if not _ok:
             heavy.release(LANE)
             return {"skipped": f"GPU memory - {_why}"}
         try:
             done = []
-            for r in candidates(n):
+            for r in todo:
                 if _STOP["flag"]:
                     break
                 heavy.touch(LANE)             # a long batch must not lose the lane

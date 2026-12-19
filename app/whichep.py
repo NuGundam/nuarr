@@ -181,7 +181,7 @@ def ask_ai(show: str, text: str, ea, eb) -> int | None:
     try:
         if not qwenvl.present(qwenvl.MODEL_DEFAULT):
             return None
-        if not gpubudget.make_room(qwenvl.LOAD_GB, "which episode", 300)[0]:
+        if not gpubudget.make_room(gpubudget.COST_GB["qwenvl"], "which episode", 300)[0]:
             return None
         got = _ask(show, s, ea, eb), _ask(show, s, eb, ea)
     except Exception:                                            # noqa: BLE001

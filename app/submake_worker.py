@@ -279,7 +279,12 @@ def burned_english(src, ffmpeg, duration, frames=24):
 # stretches were asked again, one file came out slower - so translation stays
 # one at a time.
 LISTEN_BATCH = os.environ.get("NUARR_SUBMAKE_SEQ", "") != "1"
-BATCH_SIZE = 16
+# EIGHT, NOT SIXTEEN (2026-12-19, _tmp/gpu). Sixteen at a time with the show's
+# names told to Whisper peaked at 11.2 GB, in jumps of 3-6 GB within seconds;
+# eight peaks at 7.6. On 7 files eight was no slower (the first pass 3-14 %
+# quicker) and its words matched the files' own subtitles equally well, within
+# 0.4 points either way (Goblet of Fire against the real ones: 81.8 and 81.7 %).
+BATCH_SIZE = 8
 WEAK_WPS = 0.9            # words a second below which a stretch of 3 s+ is asked again
 WEAK_LOGPROB = -0.8
 
@@ -411,7 +416,7 @@ def listen_stretches(m, audio, utt, wlang, task, good, stats=None):
                 n += 1
                 if n % 40 == 0:
                     say(stage="listening", pct=8 + 24 * min(1.0, i / max(1, len(utt))),
-                        note=f"{i + 1} of {len(utt)} stretches, sixteen at a time")
+                        note=f"{i + 1} of {len(utt)} stretches, {BATCH_SIZE} at a time")
             retry = []
             for i, (s, e) in enumerate(utt):
                 sg = [x for x in by.get(i, []) if not _leak(x.text)]

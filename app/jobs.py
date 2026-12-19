@@ -5883,7 +5883,7 @@ async def _submake_job(w: Worker) -> None:
         return
     before = os.path.getsize(job.path) if os.path.exists(job.path) else 0
     try:
-        ok, why = await asyncio.to_thread(_gb.make_room, _gb.COST_GB["qwen"], "submake", 300)
+        ok, why = await asyncio.to_thread(_gb.make_room, _gb.COST_GB["submake"], "submake", 300)
         if not ok:
             _defer(job, f"GPU memory - {why}")
             return
@@ -5907,6 +5907,8 @@ async def _submake_job(w: Worker) -> None:
                                      bool(plan.get("retime")))
     finally:
         heavy.release(submake.LANE)
+        from . import nugpu
+        nugpu.done("submake")
     after = os.path.getsize(job.path) if os.path.exists(job.path) else before
     why = str(res.get("why") or "")[:200]
     if res.get("retry"):
@@ -5967,7 +5969,7 @@ async def _verify_job(w: Worker) -> None:
         return
     res: dict = {}
     try:
-        ok, why = await asyncio.to_thread(_gb.make_room, _gb.COST_GB.get("whisper_small", 1.2), "verify", 300)
+        ok, why = await asyncio.to_thread(_gb.make_room, subverify.room_gb(plan.get("source")), "verify", 300)
         if not ok:
             _defer(job, f"GPU memory - {why}")
             return

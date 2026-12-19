@@ -841,6 +841,48 @@ def _start_worker(dev: str, ct: str):
     raise RuntimeError(why[:200] or "the language worker said nothing")
 
 
+# NO ROOM ON THE CARD MEANS THE PROCESSOR, NOT THE CARD ANYWAY (2026-12-19).
+# The answer to make_room was thrown away here and the model loaded into a full
+# card. Without room it now runs on the processor, and the card is asked again
+# after CPU_RETRY_S, so one busy minute does not leave it slow for the day.
+CPU_RETRY_S = 600.0
+_CPU_RETRY_AT = 0.0
+
+
+def _room(wait: float) -> bool:
+    """Is there room on the card for this model? Never call it holding
+    _MODEL_LOCK: it can wait, and whoever wants the model closed waits too."""
+    try:
+        from . import gpubudget as _gb
+        ok, why = _gb.make_room(_gb.COST_GB["whisper_small"], "audio language ID", wait)
+    except Exception:                                        # noqa: BLE001
+        return True
+    if not ok:
+        joblog.log(f"audio language ID: no room on the card ({why}) - using the processor",
+                   "info", system="audiolang")
+    return ok
+
+
+def _back_to_card():
+    """The model running on the processor, or None when the card has room again."""
+    global _MODEL, _CPU_RETRY_AT
+    m = _MODEL
+    if not _CPU_RETRY_AT or time.time() < _CPU_RETRY_AT:
+        return m
+    _CPU_RETRY_AT = time.time() + CPU_RETRY_S
+    if not _room(0):
+        return m
+    with _MODEL_LOCK:
+        if _MODEL is not m:
+            return _MODEL
+        _MODEL, _CPU_RETRY_AT = None, 0.0
+    # whoever is still listening with the old one gets to finish
+    t = threading.Timer(180, m.close)
+    t.daemon = True
+    t.start()
+    return None
+
+
 def _model():
     """Start the worker once, share it across calls.
 
@@ -849,9 +891,13 @@ def _model():
     contend for the GPU alongside nuarr's own NVENC work. So: one worker per
     pass, kept until unload().
     """
-    global _MODEL, _MODEL_ERR
-    if _MODEL is not None and _MODEL.alive():
-        return _MODEL
+    global _MODEL, _MODEL_ERR, _CPU_RETRY_AT
+    m = _MODEL
+    if m is not None and m.alive():
+        m = _back_to_card()
+        if m is not None and m.alive():
+            return m
+    room = _room(20)                                         # before the lock
     with _MODEL_LOCK:
         if _MODEL is not None and _MODEL.alive():
             return _MODEL
@@ -876,6 +922,9 @@ def _model():
         # and a slow answer beats no answer on a machine without a usable CUDA
         # runtime.
         for dev, ct in (("cuda", "float16"), ("cpu", "int8")):
+            if dev != "cpu" and not room:
+                last = RuntimeError("no room on the card")
+                continue
             # ASK A CHILD FIRST. Constructing this model is native code, and on
             # a CPU without the instruction set CTranslate2 was built for it
             # does not raise - it executes an illegal instruction and Windows
@@ -889,13 +938,8 @@ def _model():
                 last = RuntimeError(why)
                 continue
             try:
-                if dev != "cpu":
-                    try:
-                        from . import gpubudget as _gb
-                        _gb.make_room(_gb.COST_GB.get("whisper_small", 1.2), "audio language ID", 20)
-                    except Exception:                            # noqa: BLE001
-                        pass
                 _MODEL = _start_worker(dev, ct)
+                _CPU_RETRY_AT = 0.0 if room else time.time() + CPU_RETRY_S
                 _MODEL_ERR = ""
                 global _MODEL_DEV
                 _MODEL_DEV = dev
@@ -908,8 +952,8 @@ def _model():
         raise RuntimeError(_MODEL_ERR)
 
 
-def unload() -> None:
-    """Close the worker. The sweep is a one-off; the GPU is for encoding.
+def unload(wait: bool = True) -> bool:
+    """Close the worker. wait=False: give up, False, while it is being started. The sweep is a one-off; the GPU is for encoding.
 
     This used to set _MODEL to None and let the garbage collector give the
     VRAM back, which it did - and left about 2.5 GB of host commit behind,
@@ -918,13 +962,18 @@ def unload() -> None:
     context, cuBLAS, cuDNN and CTranslate2. See _Listener.
     """
     global _MODEL
-    with _MODEL_LOCK:
+    if not _MODEL_LOCK.acquire(blocking=wait):
+        return False
+    try:
         m, _MODEL = _MODEL, None
+    finally:
+        _MODEL_LOCK.release()
     if m is not None:
         try:
             m.close()
         except Exception:                                # noqa: BLE001
             pass
+    return True
 
 
 # ---------------------------------------------------------------- ffmpeg I/O

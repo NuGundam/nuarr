@@ -12262,6 +12262,13 @@ def api_gpu_budget():
     return gpubudget.snapshot()
 
 
+@app.post("/api/gpu/nugpu")
+def api_gpu_nugpu(on: bool = True):
+    """The GPU broker's watch-only questions, on or off. Takes effect at once."""
+    from . import nugpu
+    return {"on": nugpu.set_on(on)}
+
+
 @app.get("/api/groups")
 async def api_groups(library: str = ""):
     from . import groupscore

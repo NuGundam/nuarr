@@ -768,7 +768,8 @@ def _ocr_proc(engine: str):
     p = _OCR.get("proc")
     if (p is not None and p.poll() is None
             and _OCR.get("engine") == engine
-            and _OCR.get("device") == want_dev):
+            and _OCR.get("device") == want_dev
+            and not (_OCR.get("retry") and time.time() > _OCR["retry"])):
         return p
     _ocr_close()
     # WHICH SILICON, ASKED ONCE. This was the first of two copies of
@@ -792,10 +793,18 @@ def _ocr_proc(engine: str):
         env["NUARR_QWENVL_LIVE"] = qwenvl.live_path()
     except Exception:                                            # noqa: BLE001
         env["NUARR_QWENVL"] = ""
+    # NO ROOM MEANS THE PROCESSOR, NOT THE CARD ANYWAY (2026-12-19): the answer
+    # was thrown away here and the reader loaded into a full card. The card is
+    # asked again after five minutes.
+    retry = 0.0
     if dev != "cpu":
         try:
             from . import gpubudget as _gb
-            _gb.make_room(_gb.COST_GB.get("paddle", 1.5), "paddle", 20)
+            ok, why = _gb.make_room(_gb.COST_GB["paddle"], "paddle", 20)
+            if not ok:
+                dev, retry = "cpu", time.time() + 300
+                joblog.log(f"picture reader: no room on the card ({why}) - using the processor",
+                           "info", system="hardsub")
         except Exception:                                        # noqa: BLE001
             pass
     try:
@@ -823,7 +832,8 @@ def _ocr_proc(engine: str):
                    f"falling back to Tesseract", "warn", system="hardsub")
         _OCR.update(proc=None, engine="", at=0.0)
         return None
-    _OCR.update(proc=p, engine=engine, device=dev, at=time.time())
+    # device = what was asked for, on = where it really runs
+    _OCR.update(proc=p, engine=engine, device=want_dev, on=dev, retry=retry, at=time.time())
     return p
 
 
