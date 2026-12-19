@@ -1956,9 +1956,11 @@ def _verify_missing_sync(arr_files, status, on_disk=None) -> dict:
             unlinked_held, unlinked = len(unlinked), []
         if unlinked:
             qs = ",".join("?" * len(unlinked))
-            cur.execute(f"UPDATE files SET arr_file_id=NULL, state_reason="
-                        f"'the arr no longer has a record for this file - a leftover "
-                        f"beside the copy it tracks', updated_at=? WHERE id IN ({qs})",
+            # the adoption count starts again, so the adopter looks at it now
+            cur.execute(f"UPDATE files SET arr_file_id=NULL, adopt_state=NULL, "
+                        f"adopt_attempts=0, adopt_last_at=NULL, state_reason="
+                        f"'the arr no longer has a record for this file', "
+                        f"updated_at=? WHERE id IN ({qs})",
                         [now] + unlinked)
 
         if dropped:
@@ -2133,7 +2135,10 @@ def _verify_unmanaged_sync(arr_files, status) -> dict:
             qs = ",".join("?" * len(orphan_in_known))
             cur.execute(f"UPDATE files SET state_reason='the arr manages this "
                         f"folder but never imported this file - try a rescan' "
-                        f"WHERE id IN ({qs})", orphan_in_known)
+                        # the adopter has looked closer and said why - its
+                        # answer stands over this general one
+                        f"WHERE id IN ({qs}) AND COALESCE(adopt_state,'') "
+                        f"NOT IN ('orphan','duplicate')", orphan_in_known)
         if orphan_unknown:
             qs = ",".join("?" * len(orphan_unknown))
             cur.execute(f"UPDATE files SET state_reason='not in any arr - the "

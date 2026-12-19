@@ -230,7 +230,8 @@ async def _fill_in(c, me: dict, path: str, audio_langs: str | None) -> list[str]
     if _unknown(me.get("quality")):
         try:
             pr = await c._get("/parse", title=os.path.basename(path))
-            q = ((pr or {}).get("parsedEpisodeInfo") or {}).get("quality")
+            q = (((pr or {}).get("parsedEpisodeInfo") or (pr or {}).get("parsedMovieInfo"))
+                 or {}).get("quality")
             if q and not _unknown(q):
                 me["quality"] = q
                 did.append(f"quality {q['quality']['name']}")
@@ -289,6 +290,23 @@ async def reattach(cfg, parent_id: int, path: str,
                if pathmap.same(x.get("path") or "", path)), None)
     if not me:
         return False, "the arr does not offer this file as an import candidate"
+
+    if cfg.kind == "radarr":
+        # A FILM THAT HAS A FILE IS NOT MISSING ONE. Importing a second copy
+        # from inside the film's own folder swaps which one Radarr tracks and
+        # leaves the other behind, under a quality it guessed.
+        try:
+            for f in await c._get("/moviefile", movieId=int(parent_id)) or []:
+                p = f.get("path") or ""
+                if p and not pathmap.same(p, path) and os.path.exists(pathmap.to_local(p)):
+                    return False, f"the arr already has another copy: {os.path.basename(p)[:90]}"
+        except Exception as e:
+            return False, f"could not read the film's current file: {type(e).__name__}"
+        await _fill_in(c, me, path, audio_langs)
+        if _unknown(me.get("quality")):
+            # a file stored as Unknown is renamed "[Unknown]" and replaced at
+            # the next search - worse than staying unattached
+            return False, "its quality cannot be read from its name - import it in Radarr by hand"
 
     if cfg.kind == "sonarr":
         eps = [e.get("id") for e in (me.get("episodes") or []) if e.get("id")]

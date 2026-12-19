@@ -205,14 +205,36 @@ async def _adopt_one(row: dict) -> tuple[str, str]:
             # use for a second one. That is a leftover from an upgrade or a
             # failed rename, not a failed import, and the fix is to delete it
             # rather than to rescan harder.
-            already = _episode_already_has_file(files, path)
+            already = _episode_already_has_file(files, path, cfg.kind == "radarr")
             if already:
-                return "duplicate", already
+                # NEVER IMPORT A SECOND COPY OVER THE FIRST (2026-12-19). A
+                # film had no duplicate test at all, so its leftover went on to
+                # the manual import below, which linked it with whatever
+                # quality the arr guessed. That is where the "[Unknown]" files
+                # came from: Greenland, Pokemon 3, Demon City, Who Am I?.
+                from . import twins
+                verdict, why = twins.compare(path, already[1])
+                if verdict == "unmeasured":
+                    return "still", f"{already[0]} {why[0].upper()}{why[1:]}."
+                if verdict == "keep":
+                    return "keep", f"{already[0]} Not removed: {why}. Pick one of the two."
+                return "duplicate", f"{already[0]} This file is a leftover copy, not a failed import."
 
             def _claimed(files, how):
                 for f in files or []:
                     if pathmap.same(f.get("path") or "", path):
                         with cursor() as cur:
+                            # AN IDENTITY BELONGS TO ONE ROW. When another row
+                            # already holds it, this one is redundant
+                            # bookkeeping - the scanner's rule for the same
+                            # case. The blind UPDATE raised "UNIQUE constraint
+                            # failed" and spent the file's three attempts.
+                            held = cur.execute(
+                                "SELECT id FROM files WHERE arr_name=? AND arr_file_id=?",
+                                (cfg.name, f.get("id"))).fetchone()
+                            if held and held["id"] != row["id"]:
+                                cur.execute("DELETE FROM files WHERE id=?", (row["id"],))
+                                return f"{cfg.name} already tracks it as {title} ({how})"
                             cur.execute(
                                 "UPDATE files SET arr_name=?, arr_file_id=?, "
                                 "arr_parent_id=?, state_reason=?, "
@@ -254,7 +276,7 @@ async def _adopt_one(row: dict) -> tuple[str, str]:
     return "no_folder", "no arr manages this folder"
 
 
-def _episode_already_has_file(files: list, path: str) -> str | None:
+def _episode_already_has_file(files: list, path: str, movie: bool = False) -> tuple[str, str] | None:
     """Does the arr already own a DIFFERENT file for this same episode?
 
     Matched on the season/episode in the filename against the arr's own files
@@ -262,8 +284,22 @@ def _episode_already_has_file(files: list, path: str) -> str | None:
     whatever the release group typed, and three of the four leftovers on this
     server had a mangled one ("-VARYGThere Was a Cute Girl in the Heros
     Party..."), which is presumably why the arr could not place them either.
+
+    A FILM NEEDS NO MATCHING: the files asked for are that film's own, so any
+    other one that exists is the copy the arr already has.
+
+    -> (the sentence, the local path of the arr's copy), or None
     """
     import re
+    if movie:
+        for f in files or []:
+            p = f.get("path") or ""
+            lp = pathmap.to_local(p) if p else ""
+            if not p or pathmap.same(p, path) or not os.path.exists(lp):
+                continue
+            return (f"the arr already has this film — {os.path.basename(p)[:90]} "
+                    f"({(f.get('size') or 0) / 1024 ** 3:.2f} GB).", lp)
+        return None
 
     def _key(name: str):
         r"""What identifies the episode in this filename.
@@ -302,8 +338,7 @@ def _episode_already_has_file(files: list, path: str) -> str | None:
         which = (f"S{want[1]:02d}E{want[2]:02d}" if want[0] == "se"
                  else f"the {want[1]}-{want[2][:2]}-{want[2][2:]} episode")
         return (f"the arr already has {which} — "
-                f"{os.path.basename(p)[:60]} ({gb:.2f} GB). This file is a "
-                f"leftover copy, not a failed import.")
+                f"{os.path.basename(p)[:60]} ({gb:.2f} GB).", pathmap.to_local(p))
     return None
 
 
@@ -324,6 +359,9 @@ async def adopt_now(file_id: int) -> tuple[str, str]:
         elif outcome in ("duplicate", "no_folder"):
             cur.execute("UPDATE files SET adopt_state=?, state_reason=?, adopt_last_at=? "
                         "WHERE id=?", (outcome, detail, now, file_id))
+        elif outcome == "keep":
+            cur.execute("UPDATE files SET adopt_state='orphan', state_reason=?, adopt_attempts=?, "
+                        "adopt_last_at=? WHERE id=?", (detail, MAX_ATTEMPTS, now, file_id))
         else:
             cur.execute("UPDATE files SET state_reason=?, adopt_last_at=? WHERE id=?",
                         (detail, now, file_id))
@@ -403,6 +441,17 @@ async def sweep() -> dict:
                         "state_reason=?, adopt_attempts=?, adopt_last_at=? "
                         "WHERE id=?", (detail, MAX_ATTEMPTS, now, r["id"]))
                 joblog.log(f"leftover copy: {title} — {detail}", "warn")
+            elif outcome == "keep":
+                # Two copies, and the untracked one may be the better. Settled
+                # until a person picks, so it is not retried - and it stays on
+                # the Health page, which is where that person will look.
+                orphaned += 1
+                with cursor() as cur:
+                    cur.execute(
+                        "UPDATE files SET adopt_state='orphan', "
+                        "state_reason=?, adopt_attempts=?, adopt_last_at=? "
+                        "WHERE id=?", (detail, MAX_ATTEMPTS, now, r["id"]))
+                joblog.log(f"two copies, pick one: {title} — {detail}", "warn")
             elif outcome == "no_folder":
                 no_folder += 1
                 with cursor() as cur:
@@ -473,8 +522,14 @@ RECYCLE_AFTER_S = 6 * 3600
 RECYCLE_TOGGLE = "adopt.recycle_dupes"
 
 
-async def _still_duplicate(path: str) -> str | None:
-    """Ask the arr NOW, not the database. None means 'do not touch'."""
+async def _still_duplicate(path: str) -> tuple[str, str]:
+    """Ask the arr NOW, not the database.
+
+    -> ("leftover", why)   may go to the bin
+       ("keep", why)       a second copy, but possibly the better one
+       ("tracked", "")     the arr has taken this very file since
+       ("unknown", why)    could not be confirmed: do not touch
+    """
     from .arr import shared_client
     for cfg in SETTINGS.arrs:
         if not cfg.enabled or not cfg.api_key:
@@ -489,11 +544,19 @@ async def _still_duplicate(path: str) -> str | None:
             files = await c._get(f"/{kind}", **{key: parent.get("id")})
             if any(pathmap.same(f.get("path") or "", path)
                    for f in files or []):
-                return None      # the arr adopted it since - not a leftover
-            return _episode_already_has_file(files, path)
-        except Exception:
-            return None          # cannot confirm -> keep the file
-    return None
+                return "tracked", ""   # the arr adopted it since
+            got = _episode_already_has_file(files, path, cfg.kind == "radarr")
+            if not got:
+                return "unknown", "the arr no longer has another copy of it"
+            from . import twins
+            verdict, why = twins.compare(path, got[1])
+            if verdict == "unmeasured":
+                return "unknown", why
+            return verdict, (f"{got[0]} Not removed: {why}. Pick one of the two."
+                             if verdict == "keep" else got[0])
+        except Exception as e:
+            return "unknown", f"{cfg.name}: {type(e).__name__}"
+    return "unknown", "no arr answered for this folder"
 
 
 async def _untracked_sibling(path: str) -> str | None:
@@ -528,7 +591,12 @@ async def _untracked_sibling(path: str) -> str | None:
             # test below stays a set lookup rather than an n-by-m compare.
             tracked = {pathmap._norm(pathmap.to_local(f.get("path") or ""))
                        for f in files or []}
+            # Only against a copy the arr tracks: with neither of the two
+            # tracked there is nothing to call the other one a twin OF.
+            if pathmap._norm(path) not in tracked:
+                return None
             folder = os.path.dirname(path)
+            from . import twins
             for name in os.listdir(folder):
                 cand = os.path.join(folder, name)
                 if pathmap.same(cand, path):
@@ -538,7 +606,10 @@ async def _untracked_sibling(path: str) -> str | None:
                     continue
                 if pathmap._norm(cand) in tracked:
                     continue
-                if os.path.isfile(cand):
+                # extras (.srt, .nfo) share the episode number and are not copies
+                if os.path.splitext(name)[1].lower() != os.path.splitext(path)[1].lower():
+                    continue
+                if os.path.isfile(cand) and twins.compare(cand, path)[0] == "leftover":
                     return cand
             return None
         except Exception:
@@ -569,8 +640,18 @@ async def _recycle_leftovers() -> dict:
                             "'leftover copy was already removed', "
                             "updated_at=? WHERE id=?", (now, r["id"]))
             continue
-        why = await _still_duplicate(path)
-        if not why:
+        verdict, why = await _still_duplicate(path)
+        if verdict == "unknown":
+            out["kept"] += 1         # asked again at the next sweep
+            continue
+        if verdict == "keep":
+            with cursor() as cur:
+                cur.execute("UPDATE files SET state='new', adopt_state='orphan', adopt_attempts=?, "
+                            "state_reason=?, updated_at=? WHERE id=?", (MAX_ATTEMPTS, why, now, r["id"]))
+            joblog.log(f"two copies, pick one: {title} — {why}", "warn")
+            out["kept"] += 1
+            continue
+        if verdict == "tracked":
             # The arr now tracks the copy we classified - either the verdict
             # was stale, or an import ping-pong flipped the roles. If a
             # same-episode sibling exists that the arr does NOT track, that
