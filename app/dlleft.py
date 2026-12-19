@@ -67,13 +67,19 @@ def _roots() -> list:
                 try:
                     misc = (_Sab(c)._get(mode="get_config", section="misc").get("config") or {}).get("misc") or {}
                     d = misc.get("complete_dir") or ""
-                    if d and os.path.isabs(d) and os.path.isdir(d):
+                    if d and os.path.isabs(d) and os.path.isdir(d) and not _protected(d):
                         found.add(os.path.normpath(d))
                 except Exception:                                # noqa: BLE001
                     pass
     except Exception:                                            # noqa: BLE001
         pass
     # where the arrs actually took imports from - covers a client nuarr cannot ask
+    # ONE IMPORT DOES NOT MAKE A DOWNLOAD FOLDER. 2026-12-18: a single manual
+    # import from C:\\nuarr\\_tmp\\... made C:\\nuarr a "completed folder", and
+    # the sweep recycled nuarr's own app, assets, tools and backups folders
+    # three times. A folder counts only when many imports came out of it, and
+    # never when it is, or holds, a program or system folder.
+    seen: dict = {}
     for a in arrs:
         try:
             h = _call(a, "/api/v3/history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=3")
@@ -84,10 +90,43 @@ def _roots() -> list:
                     base = os.sep.join(parts[:2]) + os.sep if parts[0].endswith(":") else ""
                     cand = os.path.normpath(os.path.join(parts[0] + os.sep, parts[1]))
                     if os.path.isdir(cand) and not cand.lower().startswith(("p:\\", "\\\\")):
-                        found.add(cand)
+                        seen[cand] = seen.get(cand, 0) + 1
         except Exception:                                        # noqa: BLE001
             continue
+    for cand, n in seen.items():
+        if n >= MIN_IMPORTS and not _protected(cand):
+            found.add(cand)
     return sorted(found)
+
+
+MIN_IMPORTS = 10
+
+
+def _protected(path: str) -> bool:
+    """True for a folder the sweep must never treat as a download folder: a
+    drive root, nuarr's own program or data folder, Windows, Program Files, a
+    user profile - or anything those sit inside or that sits inside them."""
+    def n(x):
+        return os.path.normcase(os.path.normpath(os.path.abspath(x))).rstrip("\\/") + os.sep
+    try:
+        p = n(path)
+        if len(p) <= 3:
+            return True
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        keep = [here, os.getcwd(), os.path.expanduser("~")]
+        for k in ("ProgramData", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                  "USERPROFILE", "PUBLIC"):
+            if os.environ.get(k):
+                keep.append(os.environ[k])
+        if os.environ.get("SystemDrive"):
+            keep.append(os.path.join(os.environ["SystemDrive"] + os.sep, "Users"))
+        for k in keep:
+            k = n(k)
+            if p.startswith(k) or k.startswith(p):
+                return True
+        return False
+    except Exception:                                            # noqa: BLE001
+        return True
 
 
 def _tracked() -> set:
@@ -158,6 +197,8 @@ def scan() -> dict:
     removed, listed = [], []
     now = time.time()
     for root in rs:
+        if _protected(root):
+            continue
         try:
             names = os.listdir(root)
         except OSError:
