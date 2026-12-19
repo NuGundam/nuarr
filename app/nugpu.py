@@ -21,6 +21,7 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 
 URL = os.environ.get("NUARR_NUGPU_URL", "http://127.0.0.1:8792")
@@ -76,6 +77,16 @@ def _post(path: str, body: dict) -> dict:
         raise OSError("left alone after an error")
     try:
         return _send(path, body)
+    except urllib.error.HTTPError as e:
+        # AN ANSWER, NOT A BROKEN BROKER. 404 = it restarted and no longer
+        # knows this lease (it keeps none across a restart): forget it too.
+        e.close()
+        if e.code == 404 and path.startswith("/lease/"):
+            with _LOCK:
+                _LEASES.pop(path.split("/")[2], None)
+            return {}
+        _QUIET["until"] = time.time() + 60
+        raise
     except Exception:
         _QUIET["until"] = time.time() + 60
         raise
