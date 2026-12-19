@@ -591,7 +591,9 @@ def old_release(file_id: int) -> dict:
                  and _key(e.get("sourceTitle")) == _key(imp.get("sourceTitle"))), None)
     return {"title": imp.get("sourceTitle") or "", "deleted": d.get("sourceTitle") or "",
             "deleted_at": d.get("date"), "gb": round(int((d.get("data") or {}).get("size") or 0) / 1e9, 2),
-            "indexer": ((grab or {}).get("data") or {}).get("indexer") or "", "arr": a.name}
+            "indexer": ((grab or {}).get("data") or {}).get("indexer") or "", "arr": a.name,
+            # what the arr knew the old file as - handed back with it on a restore
+            "quality": d.get("quality"), "languages": d.get("languages") or []}
 
 
 def _in_recycle(a, deleted: str) -> str:
@@ -644,20 +646,62 @@ def _restore(file_id: int, recycle_only: bool = False) -> dict:
     src = _in_recycle(a, old.get("deleted"))
     if src:
         _step(file_id, "found it in the recycle bin - putting it back and importing it")
-        dst = os.path.join(os.path.dirname(f["path"]), os.path.basename(src))
-        os.replace(src, dst)
-        q = __import__("urllib.parse").parse.urlencode(
-            {"folder": os.path.dirname(dst), "filterExistingFiles": "false",
-             **({"seriesId": ids["seriesId"]} if "seriesId" in ids else {"movieId": ids["movieId"]})})
-        c = next((c for c in (_call(a, "/api/v3/manualimport?" + q) or [])
-                  if os.path.normcase(c.get("path") or "") == os.path.normcase(dst)), None)
-        if not c:
-            return {"ok": False, "why": f"put {os.path.basename(dst)} back beside the file, but the arr does "
-                                        f"not offer it for import - import it in the arr by hand"}
-        fl = {"path": c["path"], "quality": c.get("quality"), "languages": c.get("languages") or [],
-              "releaseGroup": c.get("releaseGroup") or ""}
+        # OUT OF THE LIBRARY FOLDER, AND VERIFIED (2026-12-19). The file used
+        # to be put back beside the cut one and imported from there. The arr
+        # answers an import from inside its own folder with "completed" and
+        # changes nothing, and the candidate it offered carried quality
+        # Unknown and no group - Greenland and Pokemon 3 ended as
+        # "[Unknown]" orphans beside the cut copy while this said "fixed".
+        # So: staged in the download folder, handed over with the quality and
+        # group the arr's own history has for it, and believed only once the
+        # arr has moved it.
+        import shutil
+        import time as _t
+        stage = ""
+        try:
+            from . import dlleft
+            root = next((r for r in dlleft._roots() if os.path.isdir(r)), "")
+            if root:
+                stage = os.path.join(root, "nuarr-restore-" + os.path.splitext(os.path.basename(src))[0][:80])
+        except Exception:                                        # noqa: BLE001
+            stage = ""
+        dst = src
+        if stage:
+            os.makedirs(stage, exist_ok=True)
+            dst = os.path.join(stage, os.path.basename(src))
+            shutil.move(src, dst)
+        stem = os.path.splitext(os.path.basename(src))[0]
+        grp = stem.rsplit("-", 1)[1].strip() if "]-" in stem else ""
+        fl = {"path": dst, "languages": old.get("languages") or [], "releaseGroup": grp}
+        if old.get("quality"):
+            fl["quality"] = old["quality"]
         fl.update({k: ids[k] for k in ("seriesId", "episodeIds", "movieId") if k in ids})
-        _call(a, "/api/v3/command", "POST", {"name": "ManualImport", "files": [fl], "importMode": "move"})
+        cmd = _call(a, "/api/v3/command", "POST", {"name": "ManualImport", "files": [fl], "importMode": "move"}) or {}
+        end = _t.time() + 600
+        st = ""
+        while _t.time() < end:
+            _t.sleep(5)
+            try:
+                st = (_call(a, f"/api/v3/command/{cmd.get('id')}") or {}).get("status") or ""
+            except Exception:                                    # noqa: BLE001
+                st = ""
+            if st in ("completed", "failed", "aborted", "cancelled"):
+                break
+        if st != "completed" or os.path.isfile(dst):
+            # not taken: back to the bin, where the next try will find it
+            try:
+                if dst != src and os.path.isfile(dst):
+                    shutil.move(dst, src)
+                    os.rmdir(stage)
+            except OSError:
+                pass
+            return {"ok": False, "why": f"{a.name} did not take the old file back from its recycle bin "
+                                        f"(import {st or 'gave no answer'})"}
+        try:
+            if stage:
+                os.rmdir(stage)
+        except OSError:
+            pass
         cut = _safe_now(file_id)
         set_state(file_id, "fixed", f"the old file came back from {a.name}'s recycle bin: {os.path.basename(dst)}",
                   arr=a.name, cut_release=cut)
