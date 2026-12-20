@@ -799,7 +799,7 @@ def _norm_word(w: str) -> str:
     return re.sub(r"[^0-9a-z\u00c0-\u024f']", "", w.lower())
 
 
-def _word_cues(src: str, ord_: int) -> list:
+def _word_cues(src: str, ord_: int, least: int = 4) -> list:
     """[(start seconds, [words])] - spoken lines only, sound descriptions out."""
     ff = _ff()[0]
     raw = subprocess.run([ff, "-v", "error", "-i", src, "-map", f"0:s:{ord_}", "-f", "srt", "-"],
@@ -812,7 +812,7 @@ def _word_cues(src: str, ord_: int) -> list:
         t0 = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000
         text = re.sub(r"<[^>]+>|\{[^}]*\}|\[[^\]]*\]|\([^)]*\)|^[A-Z][A-Z .']+:|[\u266a\u266b#]", " ", m.group(5), flags=re.M)
         words = [w for w in (_norm_word(x) for x in text.split()) if w]
-        if len(words) >= 4:
+        if len(words) >= least:
             out.append((t0, words))
     return out
 
@@ -1069,6 +1069,47 @@ RETIME_REACH = 8.0            # a line is looked for this far either side of whe
 RETIME_MIN = 0.45             # a line nearer its words than this is not touched
 
 
+WHOLE_MIN = 30               # matched lines needed when the whole file was heard
+WHOLE_SHARE = 0.2            # and at least this share of the lines looked for
+
+
+def whole_offsets(src: str, dur: float, t: dict) -> tuple:
+    """(offset of every line found, middle one per sixth of the file), the whole file heard.
+
+    FOUR 75-SECOND SAMPLES FOUND 13 LINES in Dexter's Laboratory S02E88, 15 in
+    Mega Man S02E06 and 1 in Robot Carnival: short shouted lines, long stretches
+    without talk. The word check gave up, the pattern match called tracks out of
+    step that sit within half a second of their words (2026-12-20)."""
+    import difflib
+    from .subalign import norm
+    big = bool(os.environ.get("NUARR_WORDS_BIG"))
+    if not big and _BIG["m"] is None and _WM["m"] is not None:
+        _BIG.update(m=_WM["m"], name="small", dev=_WM.get("dev") or "")     # loaded already
+    heard = hear_all(src, dur, t["audio_ord"], WORD_LANGS[(t.get("audio_lang") or "").lower()],
+                     "large" if big else "small")
+    cues = sorted(_word_cues(src, t["ord"], 2))
+    W = [(norm(w), n, k) for n, (_, cw) in enumerate(cues) for k, w in enumerate(cw) if norm(w)]
+    at: dict = {}
+    for b in difflib.SequenceMatcher(None, [w[0] for w in W], [h[0] for h in heard], autojunk=False).get_matching_blocks():
+        if b.size >= 3:
+            for j in range(b.size):
+                _, n, k = W[b.a + j]
+                at.setdefault(n, {})[k] = heard[b.b + j]
+    offs, parts = [], {}
+    for n, got in at.items():
+        if 0 not in got:
+            continue
+        s, e = got[0][1], got[0][2]
+        s = e - 0.5 if e - s > 0.6 else s      # a first word stretched back over the pause
+        if 1 in got and got[1][1] - s > 1.5:
+            s = got[1][1] - 0.28               # or left behind on its far side
+        offs.append(cues[n][0] - s)
+        parts.setdefault(int(6 * cues[n][0] / max(dur, 1.0)), []).append(offs[-1])
+    if len(offs) < max(WHOLE_MIN, WHOLE_SHARE * len(cues)):
+        return offs, []
+    return offs, [float(np.median(v)) for _, v in sorted(parts.items()) if len(v) >= 3]
+
+
 def words_stage(src: str, dur: float, tracks: list) -> None:
     """Confirm every track about to be called out of step against the spoken words."""
     import difflib
@@ -1109,6 +1150,11 @@ def words_stage(src: str, dur: float, tracks: list) -> None:
             if len(offs) >= 3:
                 per.append(float(np.median(offs)))
             allo += offs
+        whole = False
+        if len(allo) < WORD_MIN or len(per) < 2 or os.environ.get("NUARR_WORDS_WHOLE"):
+            got, parts_ = whole_offsets(src, dur, t)
+            if len(parts_) >= 2:
+                allo, per, whole = got, parts_, True
         if len(allo) < WORD_MIN or len(per) < 2:
             t["words"] = {"n": len(allo), "note": "too few lines found in the speech to check"}
             continue
@@ -1123,6 +1169,8 @@ def words_stage(src: str, dur: float, tracks: list) -> None:
         t["words"] = {"n": len(allo), "median": round(med, 2), "windows": [round(x, 2) for x in per],
                       "near": round(near, 2), "was": t.get("verdict")}
         t["words"]["spread"] = round(spread, 2)
+        if whole:
+            t["words"]["whole"] = True         # heard end to end, not in four samples
         # IN STEP MEANS WHAT IT MEANS EVERYWHERE ELSE HERE: a line may lead its
         # words a little (subtitles are cut that way, and Erik's rule is early
         # is fine, late is not) - up to 0.6 s early, 0.3 s late, in every part.

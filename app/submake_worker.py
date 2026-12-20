@@ -76,7 +76,10 @@ HALLU = re.compile(r"thank(s| you) for (watching|your view)|translated by|subtit
                    r"suscr[ií]bete|gracias por ver|subt[ií]tulos (realizados )?por|"
                    # ...and in English when it translates them
                    r"see you (in the|on the) next (video|episode)|don'?t forget to (like|subscribe)|"
-                   r"hit the bell", re.I)
+                   r"hit the bell|"
+                   # a caption service's credit over a silent opening - it stood in
+                   # 148 made tracks before it was listed here (2026-12-20)
+                   r"gettranscribed|captions? by \w", re.I)
 # THE SPEECH THE DETECTOR MISSED. Silero VAD at 0.5 marked 35.6 minutes of
 # The Velvet Collection's 82-minute finale as speech, and almost all of that got
 # a line - but 10 of the 25 longest stretches WITHOUT a line held dialogue it
