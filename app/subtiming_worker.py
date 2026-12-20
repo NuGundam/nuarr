@@ -1151,7 +1151,14 @@ def words_stage(src: str, dur: float, tracks: list) -> None:
                 per.append(float(np.median(offs)))
             allo += offs
         whole = False
-        if len(allo) < WORD_MIN or len(per) < 2 or os.environ.get("NUARR_WORDS_WHOLE"):
+        # A FEW LINES MAY CLEAR A TRACK, NOT CONDEMN IT: 22 lines put Another
+        # S01E12's dub track 0.32 s late, the whole file (146 lines) 0.24 s.
+        few = False
+        if WORD_MIN <= len(allo) < WHOLE_MIN:
+            m_ = float(np.median(allo))
+            few = not (-0.6 <= m_ <= 0.3 and sum(abs(o - m_) <= 0.8 for o in allo) >= WORD_TIGHT * len(allo)
+                       and all(-0.9 <= x <= 0.45 for x in per))
+        if few or len(allo) < WORD_MIN or len(per) < 2 or os.environ.get("NUARR_WORDS_WHOLE"):
             got, parts_ = whole_offsets(src, dur, t)
             if len(parts_) >= 2:
                 allo, per, whole = got, parts_, True
