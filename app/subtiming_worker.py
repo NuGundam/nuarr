@@ -167,6 +167,14 @@ def cue_pieces(dur: float, sampled: bool, ks=None) -> list:
     return out
 
 
+def on_clock(t0: float = 0.0) -> list:
+    """Raw sound that starts where the file says it does, silence put back
+    before a late start - see ON_CLOCK in submake_worker. Only for a cut that
+    begins at 0: one that begins later is on the clock already, and under
+    -copyts this filter made 490 s out of a 90 s piece (measured)."""
+    return [] if t0 > 0 else ["-af", f"aresample={SR}:async=1:first_pts=0"]
+
+
 def _vad_file(fp: str, t0: float, sp: np.ndarray) -> None:
     from faster_whisper.vad import get_speech_timestamps, VadOptions
     opts = VadOptions(min_silence_duration_ms=200, speech_pad_ms=30)
@@ -209,7 +217,7 @@ def read_all(src: str, dur: float, pieces: list, a_list: list, tracks: list) -> 
             args += ["-i", src]
             L = f"{t1:.3f}"
             for i, _ in a_list:
-                args += ["-map", f"0:a:{i}", "-to", L, "-ac", "1", "-ar", str(SR), "-f", "s16le",
+                args += ["-map", f"0:a:{i}", "-to", L] + on_clock(t0) + ["-ac", "1", "-ar", str(SR), "-f", "s16le",
                          os.path.join(d, f"a{i}.raw")]
             outs = []
             for t in tracks:
@@ -843,7 +851,7 @@ def _word_times(src: str, a_ord: int, lang: str, t0: float) -> list:
             _WM["dev"] = "cpu"
     ff = _ff()[0]
     raw = subprocess.run([ff, "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{WORD_LEN:.0f}", "-i", src, "-map",
-                          f"0:a:{a_ord}", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                          f"0:a:{a_ord}"] + on_clock() + ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
                          capture_output=True, timeout=300, creationflags=NO_WINDOW).stdout
     wav = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
     if len(wav) < 16000 * 10:
@@ -1039,7 +1047,7 @@ def hear_all(src: str, dur: float, a_ord: int, lang: str, want: str = "large") -
         print(f"PROG {i}/{n} method 3 · hearing every word ({_BIG['name']})", file=sys.stderr, flush=True)
         t0 = i * step
         raw = subprocess.run([ff, "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{step:.0f}", "-i", src, "-map",
-                              f"0:a:{a_ord}", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                              f"0:a:{a_ord}"] + on_clock() + ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
                              capture_output=True, timeout=600, creationflags=NO_WINDOW).stdout
         wav = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
         if len(wav) < 16000 * 2:
@@ -1173,7 +1181,7 @@ def main() -> int:
         # THE TRACK'S OWN TEXT ONTO EVERY HEARD WORD (subalign, 2026-11-28):
         # the whole track against the whole transcript, Whisper large-v3 when
         # the card has room (--small when it has not), styled tracks too.
-        from .subalign import realign
+        from .subalign import best_of
         for o in [int(x) for x in a.tracks.split(",") if x.strip().isdigit()]:
             cod = (subs[o].get("codec_name") or "") if o < len(subs) else ""
             kind = "ass" if cod in ("ass", "ssa") else "srt" if cod in ("subrip", "srt") else ""
@@ -1185,7 +1193,7 @@ def main() -> int:
                                       "-f", kind, "-"], capture_output=True, timeout=300,
                                      creationflags=NO_WINDOW).stdout.decode("utf-8", "replace")
                 heard = hear_all(a.src, dur, a_ord, a_lang, "small" if a.small else "large")
-                txt, stt = realign(raw, kind, heard)
+                txt, stt = best_of(raw, kind, heard)
             except Exception as e:                               # noqa: BLE001
                 res.append({"ord": o, "ok": False, "why": f"{type(e).__name__}: {e}"[:200]})
                 continue

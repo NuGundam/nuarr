@@ -457,6 +457,14 @@ CENTRE = os.environ.get("NUARR_SUBMAKE_MIX", "") != "1"
 CENTRE_MIN = 0.35
 
 
+# THE SOUND KEEPS THE FILE'S CLOCK (2026-12-19). Written out raw, a soundtrack
+# starts at its first sample whatever its time stamp says: Magnum P.I. S04E20
+# opens 5.8 s in and Pokemon Heroes 3.7 s in, and every line came out that much
+# early. (The header may say 0.0 - the packets are what count.) This puts the
+# silence back, at the start and in a hole.
+ON_CLOCK = "aresample=16000:async=1:first_pts=0"
+
+
 def read_audio(src, aidx, ffmpeg):
     import numpy as np
 
@@ -465,14 +473,14 @@ def read_audio(src, aidx, ffmpeg):
                            ["-ar", "16000", "-f", "f32le", "-"], capture_output=True)
         return np.frombuffer(r.stdout, np.float32)
 
-    mix = get(["-ac", "1"])
+    mix = get(["-af", ON_CLOCK, "-ac", "1"])
     if not CENTRE or not len(mix):
         return mix
     r = subprocess.run([ffmpeg, "-hide_banner", "-i", src], capture_output=True)
     au = [ln for ln in r.stderr.decode("utf-8", "replace").splitlines() if re.search(r"Stream #0:.*Audio:", ln)]
     if int(aidx) >= len(au) or not re.search(r"\b(5\.0|5\.1|6\.1|7\.1)\b", au[int(aidx)]):
         return mix
-    c = get(["-af", "pan=mono|c0=FC"])
+    c = get(["-af", "pan=mono|c0=FC," + ON_CLOCK])
     if len(c) < 0.98 * len(mix):
         return mix
     # over the second-long blocks where something is being heard at all
@@ -738,7 +746,7 @@ def verify(src, windows, wlang, model_dir, ffmpeg):
         t0 = max(0.0, float(w["t"]) - float(w.get("before", 5)))
         ln = float(w.get("len", 14))
         raw = subprocess.run([ffmpeg, "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{ln:.2f}", "-i", src,
-                              "-map", f"0:a:{int(w.get('a', 0))}", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                              "-map", f"0:a:{int(w.get('a', 0))}", "-af", ON_CLOCK, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
                              capture_output=True).stdout
         audio = np.frombuffer(raw, np.float32)
         text, speech = "", False

@@ -357,3 +357,120 @@ def realign(raw: str, kind: str, heard: list) -> tuple:
         return write_ass(lines, cues), st
     st["longer"] = tidy(cues, False)
     return write_srt(cues), st
+
+
+# ------------------------------------------------- by its own words alone ----
+def place(raw: str, kind: str, heard: list) -> tuple:
+    """(new text, stats) - every line put where its own words are said.
+
+    FOR TIMES THAT MEAN NOTHING ANY MORE (2026-12-19). align() moves a line by
+    the shift its neighbours agree on. Three Magnum P.I. episodes had been
+    retimed against sound read 5.8 s early: each line off by its own amount,
+    no shift to agree on, 70 % of lines right at best. Here the old times give
+    the ORDER of the lines and nothing else; a line not heard is fitted between
+    the ones that were. 94 % (measured on those three)."""
+    if kind == "ass":
+        lines, cues = parse_ass(raw)
+        q = sorted((c for c in cues if c.get("talk") and not c.get("dup")), key=lambda c: c["a"])
+    else:
+        lines, cues = None, parse_srt(raw)
+        q = cues
+    W, own, first = [], [], {}
+    for i, c in enumerate(q):
+        for w in c["w"]:
+            first.setdefault(i, len(W))
+            W.append(w)
+            own.append(i)
+    m = match_words(W, [h[0] for h in heard])
+    hits: dict = {}
+    for a, b in sorted(m.items()):
+        hits.setdefault(own[a], []).append((a, b))
+    for i, c in enumerate(q):
+        c["na"], n, g = None, len(c["w"]), hits.get(i)
+        if not g:
+            continue
+        runs = [[g[0]]]
+        for x in g[1:]:
+            if heard[x[1]][1] - heard[runs[-1][-1][1]][2] > 1.5:
+                runs.append([x])
+            else:
+                runs[-1].append(x)
+        h = max(runs, key=len)
+        if len(h) < max(1, (n + 2) // 3) or (n >= 4 and len(h) < 2):
+            continue
+        s, e = heard[h[0][1]][1], heard[h[0][1]][2]
+        if e - s > 0.6:                        # a first word stretched back over the pause
+            s = e - 0.5
+        c["na"] = s - PER_WORD * (h[0][0] - first[i]) - LEAD
+        c["nb"] = heard[h[-1][1]][2] + PER_WORD * (first[i] + n - 1 - h[-1][0]) + TAIL
+    # out of order = matched to the wrong saying: the longest run going forward stays
+    at = [(i, c["na"]) for i, c in enumerate(q) if c["na"] is not None]
+    keep = {i for i, _ in _lis(at)}
+    for i, _ in at:
+        if i not in keep:
+            q[i]["na"] = None
+    i, rode = 0, 0
+    while i < len(q) and keep:
+        if q[i]["na"] is not None:
+            i += 1
+            continue
+        j = i
+        while j < len(q) and q[j]["na"] is None:
+            j += 1
+        need = [read_need(c) for c in q[i:j]]
+        hi = q[j]["na"] - 0.05 if j < len(q) else None
+        lo = q[i - 1]["nb"] + 0.05 if i else max(0.0, hi - sum(need))
+        k = 1.0 if hi is None else min(1.0, max(0.15, (hi - lo) / sum(need)))
+        for c, nd in zip(q[i:j], need):
+            c["na"], c["nb"] = lo, lo + nd * k
+            lo += nd * k + 0.02
+        rode += j - i
+        i = j
+    if not keep:
+        for c in q:
+            c["na"], c["nb"] = c["a"], c["b"]
+    if kind == "ass":                          # signs go with the spoken lines around them
+        known = [(c["a"], c["na"] - c["a"]) for c in q]
+        ka = [a for a, _ in known]
+        for c in cues:
+            if "na" not in c:
+                near = known[max(0, bisect.bisect_left(ka, c["a"]) - 2):][:4]
+                d = median([s for _, s in near]) if near else 0.0
+                c["na"], c["nb"] = c["a"] + d, c["b"] + d
+    moves = sorted(abs(c["na"] - c["a"]) for c in q)
+    st = {"cues": len(cues), "spoken": sum(1 for c in q if len(c["w"]) >= 2), "found": len(keep),
+          "moved": sum(1 for x in moves if x >= 0.1), "rode": rode, "heard_words": len(heard),
+          "matched_words": len(m), "track_words": len(W), "was_off": sum(1 for x in moves if x >= 0.8),
+          "median_move": round(median(moves), 2) if moves else None, "by": "its own words"}
+    if kind == "ass":
+        st["longer"] = tidy(sorted(cues, key=lambda c: c["a"]), True)
+        return write_ass(lines, cues), st
+    st["longer"] = tidy(cues, False)
+    return write_srt(cues), st
+
+
+def on_words(raw: str, kind: str, heard: list) -> tuple:
+    """(lines looked at, share of them starting within a second of their words)."""
+    import difflib
+    q = parse_ass(raw)[1] if kind == "ass" else parse_srt(raw)
+    q = sorted((c for c in q if c["w"]), key=lambda c: c["a"])
+    W = [(w, i, k) for i, c in enumerate(q) for k, w in enumerate(c["w"])]
+    d = {}
+    for b in difflib.SequenceMatcher(None, [x[0] for x in W], [h[0] for h in heard], autojunk=False).get_matching_blocks():
+        if b.size >= 3:
+            for j in range(b.size):
+                _, i, k = W[b.a + j]
+                if k == 0:
+                    d[i] = abs(q[i]["a"] - heard[b.b + j][1])
+    return len(d), (sum(1 for x in d.values() if x <= 1.0) / len(d) if d else 0.0)
+
+
+def best_of(raw: str, kind: str, heard: list) -> tuple:
+    """realign(), or place() where the old times were too far gone for it."""
+    a = realign(raw, kind, heard)
+    n, good = on_words(a[0], kind, heard)
+    if n < 30 or good >= 0.85:
+        return a
+    b = place(raw, kind, heard)
+    nb, gb = on_words(b[0], kind, heard)
+    return b if nb >= 0.9 * n and gb >= good + 0.08 and gb >= 0.85 else a
