@@ -80,6 +80,29 @@ def _ass_ts(ms: int) -> str:
     return f"{h}:{m:02}:{s:02}.{ms // 10:02}"
 
 
+def carry_palettes(sets) -> int:
+    """A picture with no palette of its own takes the one its epoch last set.
+
+    PGS KEEPS A PALETTE FOR THE WHOLE EPOCH: a display set that only swaps the
+    picture may leave the palette out and use the one already loaded. pgsrip
+    0.4.0 drops such a picture ("no palette") - 62 of 590 lines of Food Wars!
+    S01E24, most of them dialogue (2026-12-20). Returns how many were given one."""
+    last, n = {}, 0
+    for ds in sets:
+        try:
+            if ds.is_start():
+                last = {}
+            pds = ds.pds_segments
+            if pds:
+                last.update({p.palette_id: p for p in pds})
+            elif ds.ods_segments and last:
+                ds.segments = list(ds.segments) + list(last.values())
+                n += 1
+        except Exception:                                        # noqa: BLE001
+            continue
+    return n
+
+
 def read_sup(path: str, limit: int = 0):
     """Decode the .sup into (image, start_ms, end_ms, x, y, video_w, video_h).
 
@@ -106,6 +129,7 @@ def read_sup(path: str, limit: int = 0):
     if _p is not None:
         name = os.path.basename(path)
         sets = list(_p.read_display_sets(data, name))
+        carry_palettes(sets)
         vw = next((ds.pcs.width for ds in sets if ds.pcs.width), 1920) or 1920
         vh = next((ds.pcs.height for ds in sets if ds.pcs.height), 1080) or 1080
         out = []
