@@ -477,7 +477,7 @@ def fix(file_id: int, path: str, tracks: list) -> dict:
         res = fileops.safe_replace(path, tmp, **_oc(path, "subtiming"))
         fileops._quiet_remove(tmp)
         if not getattr(res, "ok", False):
-            return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(res, 'why', '')}"}
+            return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(res, 'detail', '') or getattr(res, 'why', '')}"}
     # a different file now: re-probe, new size and mtime
     try:
         from . import jobs as _jobs
@@ -746,7 +746,7 @@ def fix_piecewise(file_id: int, path: str, tracks: list) -> dict:
             from .jobs import outside_commit as _oc
             res = fileops.safe_replace(path, tmp, **_oc(path, "subtiming"))
             if not getattr(res, "ok", False):
-                return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(res, 'why', '')}"}
+                return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(res, 'detail', '') or getattr(res, 'why', '')}"}
     finally:
         fileops._quiet_remove(tmp)
         for s in side:

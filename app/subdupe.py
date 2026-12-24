@@ -514,7 +514,7 @@ def fix_one(file_id: int, report=None) -> dict:
         fileops._quiet_remove(tmp)      # finished with, succeed or fail
         if not getattr(res, "ok", False):
             return {"ok": False,
-                    "why": f"could not put it in place: {getattr(res, 'why', '')}"}
+                    "why": f"could not put it in place: {(getattr(res, 'detail', '') or getattr(res, 'why', ''))}"}
         # AND THE RECORD IS REFRESHED, which is the lesson that created this
         # module in the first place.
         try:

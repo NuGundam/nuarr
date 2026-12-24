@@ -2260,7 +2260,7 @@ def mark_one(file_id: int, kind: str = "") -> dict:
         if not getattr(res, "ok", False):
             return {"ok": False,
                     "why": f"could not put the file in place: "
-                           f"{getattr(res, 'why', '')}"}
+                           f"{(getattr(res, 'detail', '') or getattr(res, 'why', ''))}"}
     finally:
         for p in (srt, tmp):
             try:

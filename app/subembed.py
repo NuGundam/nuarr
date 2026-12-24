@@ -306,7 +306,7 @@ def _screen(file_id: int, path: str, takes: list) -> list:
                   bool(getattr(rr, "ok", False)),
                   "it was empty - recycled" if getattr(rr, "ok", False)
                   else f"it is empty and could not be recycled: "
-                       f"{getattr(rr, 'why', '')}")
+                       f"{(getattr(rr, 'detail', '') or getattr(rr, 'why', ''))}")
             continue
         _note(file_id, path, side, t.get("lang") or "", False, why)
     return good
@@ -913,7 +913,7 @@ def _recycle_drops(file_id: int, path: str, drops: list) -> dict:
         else:
             out["kept"].append(os.path.basename(d["sidecar"]))
             _note(file_id, path, d["sidecar"], d["lang"], False,
-                  f"could not recycle it: {getattr(rr, 'why', '')}"[:200])
+                  f"could not recycle it: {(getattr(rr, 'detail', '') or getattr(rr, 'why', ''))}"[:200])
     return out
 
 
@@ -1295,7 +1295,7 @@ def _embed_tail(file_id, path, takes, drops, cmd, tmp, report, work=None,
     # success branch was the one that leaked.
     fileops._quiet_remove(tmp)
     if not getattr(res, "ok", False):
-        why = f"could not put the rebuilt file in place: {getattr(res, 'why', '')}"
+        why = f"could not put the rebuilt file in place: {getattr(res, 'detail', '') or getattr(res, 'why', '')}"
         _note(file_id, path, "", "", False, why)
         return {"ok": False, "why": why}
 
@@ -1841,7 +1841,7 @@ def delete_broken(keys) -> dict:
                   "unreadable - the subtitle file was recycled")
         else:
             kept.append(os.path.basename(p)
-                        + f" ({getattr(rr, 'why', '')})")
+                        + f" ({(getattr(rr, 'detail', '') or getattr(rr, 'why', ''))})")
     bits = []
     if gone:
         bits.append(f"{gone} unreadable subtitle file(s) recycled")

@@ -674,7 +674,7 @@ def put_real(file_id: int) -> dict:
         from .jobs import outside_commit as _oc
         rep = fileops.safe_replace(path, tmp, **_oc(path, "submake"))
         if not getattr(rep, "ok", False):
-            return {"ok": False, "busy": True, "why": f"could not put the rebuilt file in place: {getattr(rep, 'why', '')}"}
+            return {"ok": False, "busy": True, "why": f"could not put the rebuilt file in place: {getattr(rep, 'detail', '') or getattr(rep, 'why', '')}"}
         try:
             from . import audiolang as _al, integrity as _integ
             _al.restamp(int(file_id), path)
@@ -1574,7 +1574,7 @@ def restyle_one(file_id: int, style: str = "", srt_text: str = "", add: bool = F
         from .jobs import outside_commit as _oc
         rep = fileops.safe_replace(path, tmp, **_oc(path, "submake"))
         if not getattr(rep, "ok", False):
-            return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(rep, 'why', '')}"}
+            return {"ok": False, "why": f"could not put the rebuilt file in place: {getattr(rep, 'detail', '') or getattr(rep, 'why', '')}"}
         # THE FILE'S FACTS FOLLOW IT. Only a subtitle track was added or
         # swapped; the audio and the picture are the same streams in the
         # same order, so the listen verdicts and the decode verdict are

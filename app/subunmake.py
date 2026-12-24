@@ -98,7 +98,7 @@ def remove_one(file_id: int) -> dict:
         rep = fileops.safe_replace(path, tmp, **_oc(path, "submake"))
         if not getattr(rep, "ok", False):
             return {"ok": False, "removed": False, "label": label, "retry": True,
-                    "why": f"could not put the rebuilt file in place: {getattr(rep, 'why', '')}"}
+                    "why": f"could not put the rebuilt file in place: {getattr(rep, 'detail', '') or getattr(rep, 'why', '')}"}
         try:
             from . import audiolang as _al, integrity as _integ
             _al.restamp(int(file_id), path)
