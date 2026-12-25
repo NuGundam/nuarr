@@ -569,6 +569,11 @@ def _track_class(title: str, forced: bool) -> str:
     """The five kinds an embedded track can be, from its title and flags."""
     if _is_marker(title):
         return "marker"
+    # A TRACK KEPT ON PURPOSE (2026-12-24). "English (backup)" is the old track
+    # left beside the better one that replaced it. Classed "full" it was the
+    # shorter twin, and the duplicate sweep would have removed it.
+    if re.search(r"\(backup\)\s*$", title or "", re.I):
+        return "backup"
     try:
         from . import rules as _r
         # COMMENTARY IS NOT DIALOGUE (2026-12-08). Classed "full", a commentary
