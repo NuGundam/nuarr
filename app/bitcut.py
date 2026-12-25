@@ -620,7 +620,7 @@ def restore(file_id: int, recycle_only: bool = False) -> dict:
     """Bring the file the upgrade replaced back: from the recycle bin, or by
     grabbing its release again. The janitor imports a grab as for a fuller copy.
     recycle_only stops after the bin - auto's first move, while the bin still
-    has the file (the arrs empty it after a week)."""
+    has the file (the arrs empty it after recycleBinCleanupDays)."""
     _step(file_id, "reading the arr's history for the file the upgrade replaced", "getting the old one back")
     try:
         return _restore(file_id, recycle_only)

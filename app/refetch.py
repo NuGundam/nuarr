@@ -270,7 +270,14 @@ def order_note(arr: str = "") -> str:
             f"makes the replacement search reject its own results.")
 
 
-PRIOR_MAX_AGE_S = 6 * 86400       # inside the arrs' seven-day recycle bin
+def _prior_max_age(mm: dict) -> float:
+    """How old a replaced copy may be and still be safe to put back: half a day
+    inside the arr's own recycle-bin clean-up setting (0 there = never cleaned)."""
+    try:
+        d = int(mm.get("recycleBinCleanupDays") or 0)
+    except (TypeError, ValueError):
+        d = 0
+    return d * 86400 - 43200 if d > 0 else 30 * 86400
 
 
 async def prior_copy(file_id: int) -> dict | None:
@@ -284,7 +291,8 @@ async def prior_copy(file_id: int) -> dict | None:
         return None
     c = shared_client(cfg)
     pid, fid = int(row["arr_parent_id"]), int(row["arr_file_id"])
-    bin_ = str((await c._get("/config/mediamanagement")).get("recycleBin") or "")
+    mm = await c._get("/config/mediamanagement") or {}
+    bin_ = str(mm.get("recycleBin") or "")
     if not bin_:
         return None
     if cfg.kind == "sonarr":
@@ -305,7 +313,7 @@ async def prior_copy(file_id: int) -> dict | None:
         return None
     last = max(gone, key=lambda h: h["date"])
     at = datetime.fromisoformat(last["date"].replace("Z", "+00:00"))
-    if (now - at).total_seconds() > PRIOR_MAX_AGE_S:
+    if (now - at).total_seconds() > _prior_max_age(mm):
         return None
     name = PureWindowsPath(last.get("sourceTitle") or "").name
     here = PureWindowsPath(row["path"])

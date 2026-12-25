@@ -30,7 +30,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
+import threading
 import time
 
 from . import joblog
@@ -314,6 +316,134 @@ def snapshot(limit: int = 400) -> dict:
         x["size"] += r["size"] or 0
     return {"on": enabled(), "days": d, "n": tot[0], "size": tot[1], "drives": drives,
             "held": held, "done": done, **STATE}
+
+
+# ---- what Sonarr and Radarr are keeping ------------------------------------
+# They have a recycle folder of their own, emptied on their own schedule. nuarr
+# only reads it, so the page can show what is in there and for how long.
+_VID = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".webm")
+_ARR_TTL = 300
+_ARR: dict = {"at": 0.0, "data": None}
+_ARR_LOCK = threading.Lock()
+
+
+def _eps(name: str) -> set:
+    m = re.search(r"S(\d+)((?:-?E\d+)+)", name, re.I)
+    return {(int(m[1]), int(e)) for e in re.findall(r"E(\d+)", m[2], re.I)} if m else set()
+
+
+def _ts(iso: str) -> float:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat((iso or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _library(titles: set) -> dict:
+    """{title folder: [(file name, size, episodes)]} for the titles asked for."""
+    from .db import cursor
+    out: dict = {}
+    with cursor() as c:
+        rows = c.execute("SELECT path, size FROM files WHERE state != 'deleted'").fetchall()
+    for r in rows:
+        parts = (r["path"] or "").split("\\")
+        t = next((p.lower() for p in parts[1:-1] if p.lower() in titles), "")
+        if t:
+            out.setdefault(t, []).append((parts[-1], r["size"] or 0, _eps(parts[-1])))
+    return out
+
+
+def arr_bins(fresh: bool = False) -> dict:
+    """What is in the arrs' recycle folders, by title. Read-only, cached 5 min."""
+    with _ARR_LOCK:
+        if not fresh and _ARR["data"] and time.time() - _ARR["at"] < _ARR_TTL:
+            return _ARR["data"]
+        d = _arr_scan()
+        _ARR.update(at=time.time(), data=d)
+        return d
+
+
+def _arr_scan() -> dict:
+    from datetime import datetime, timedelta, timezone
+    from .arrimport import _arr_call
+    from .config import SETTINGS
+    from .fileops import long_path
+    arrs, why, bins = [], {}, {}
+    for a in SETTINGS.arrs:
+        x = {"name": a.name, "kind": a.kind, "path": "", "days": 0, "next": 0.0, "n": 0, "size": 0, "error": ""}
+        arrs.append(x)
+        try:
+            mm = _arr_call(a, "/api/v3/config/mediamanagement") or {}
+            x["path"], x["days"] = mm.get("recycleBin") or "", int(mm.get("recycleBinCleanupDays") or 0)
+            for t in _arr_call(a, "/api/v3/system/task") or []:
+                if t.get("taskName") == "CleanUpRecycleBin":
+                    x["next"] = _ts(t.get("nextExecution"))
+            since = (datetime.now(timezone.utc) - timedelta(days=max(x["days"], 7) + 3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ev = "episodeFileDeleted" if a.kind == "sonarr" else "movieFileDeleted"
+            for h in _arr_call(a, f"/api/v3/history/since?date={since}&eventType={ev}") or []:
+                if h.get("eventType") == ev:
+                    was = (h.get("sourceTitle") or "").replace("/", "\\")
+                    why[os.path.basename(was).lower()] = ((h.get("data") or {}).get("reason") or "", os.path.dirname(was))
+        except Exception as e:                                   # noqa: BLE001
+            x["error"] = f"{type(e).__name__}: {e}"[:160]
+        if x["path"]:
+            bins.setdefault(os.path.normcase(os.path.normpath(x["path"])), x["path"])
+    by_kind = {x["kind"]: x for x in arrs}
+    titles: dict = {}
+    for b in bins.values():
+        try:
+            tops = [e for e in os.scandir(b) if e.is_dir() and not e.name.upper().startswith("S-1-")]
+        except OSError as e:
+            for x in arrs:
+                if x["path"] == b and not x["error"]:
+                    x["error"] = f"{type(e).__name__}: {e}"[:160]
+            continue
+        for top in tops:
+            kind = "radarr" if "{tmdb-" in top.name else "sonarr"
+            x = by_kind.get(kind) or {"name": "", "days": 0, "n": 0, "size": 0}
+            t = {"title": top.name, "arr": x["name"], "days": x["days"], "n": 0, "size": 0, "files": []}
+            for r, _d, fs in os.walk(top.path):
+                for f in fs:
+                    try:
+                        st = os.stat(long_path(os.path.join(r, f)))
+                    except OSError:
+                        continue
+                    # the arr stamps a file with the time it was binned
+                    t["files"].append({"name": f, "size": st.st_size, "at": st.st_mtime,
+                                       "video": f.lower().endswith(_VID)})
+                    t["size"] += st.st_size
+            if not t["files"]:
+                continue
+            t["n"] = len(t["files"])
+            x["n"] += t["n"]
+            x["size"] += t["size"]
+            titles[top.name.lower()] = t
+    lib = _library(set(titles)) if titles else {}
+    nocopy = 0
+    for k, t in titles.items():
+        for f in t["files"]:
+            if not f["video"]:
+                continue
+            f["why"], home = why.get(f["name"].lower(), ("", ""))
+            e = _eps(f["name"])
+            have = [x for x in lib.get(k, []) if (e and e <= x[2]) or (not e and t["arr"] == "Radarr")]
+            if not have and home:                                # a folder nuarr does not index
+                try:
+                    have = [(x.name, x.stat().st_size, None) for x in os.scandir(home)
+                            if x.name.lower().endswith(_VID) and ((e and e <= _eps(x.name)) or (not e and t["arr"] == "Radarr"))]
+                except OSError:
+                    pass
+            if have:
+                f["now"], f["now_size"] = have[0][0], have[0][1]
+            else:
+                nocopy += 1
+                t["nocopy"] = t.get("nocopy", 0) + 1
+        t["files"].sort(key=lambda f: -f["at"])
+        t["newest"], t["oldest"] = t["files"][0]["at"], t["files"][-1]["at"]
+    out = sorted(titles.values(), key=lambda t: -t["size"])
+    return {"at": time.time(), "arrs": arrs, "titles": out, "n": sum(t["n"] for t in out),
+            "size": sum(t["size"] for t in out), "nocopy": nocopy}
 
 
 async def watch() -> None:
