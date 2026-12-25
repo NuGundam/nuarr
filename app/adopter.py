@@ -497,7 +497,7 @@ async def sweep() -> dict:
             sec.keep()
             sec.note(f"{rec['recycled']} leftover cop"
                      f"{'y' if rec['recycled'] == 1 else 'ies'} moved to the "
-                     f"Recycle Bin (restorable)", "warn")
+                     f"holding folder (restorable)", "warn")
 
     STATS.update(running=False, current=None, checked=len(due),
                  adopted=adopted, orphaned=orphaned, no_folder=no_folder,
@@ -665,7 +665,7 @@ async def _recycle_leftovers() -> dict:
                         cur.execute(
                             "UPDATE files SET state='deleted', state_reason="
                             "'leftover copy (import ping-pong) moved to the "
-                            "Recycle Bin (restorable)', updated_at=? "
+                            "holding folder (restorable)', updated_at=? "
                             "WHERE path=?", (now, other))
                         # Our row's file is the arr's current pick: let the
                         # scan re-sync it rather than leaving it condemned.
@@ -678,7 +678,7 @@ async def _recycle_leftovers() -> dict:
                             "INSERT INTO history(file_id,event,detail,at) "
                             "VALUES(?,?,?,?)",
                             (r["id"], "recycled",
-                             f"untracked twin -> Recycle Bin: "
+                             f"untracked twin -> holding folder: "
                              f"{os.path.basename(other)}"[:300], now))
                     joblog.log(f"import ping-pong ended: untracked twin of "
                                f"{title} recycled (restorable)", "warn")
@@ -714,12 +714,12 @@ async def _recycle_leftovers() -> dict:
         with cursor() as cur:
             cur.execute("UPDATE files SET state='deleted', state_reason=?, "
                         "updated_at=? WHERE id=?",
-                        (f"leftover copy moved to the Recycle Bin "
+                        (f"leftover copy moved to the holding folder "
                          f"(restorable) — {why}"[:400], now, r["id"]))
             cur.execute("INSERT INTO history(file_id,event,detail,at) "
                         "VALUES(?,?,?,?)",
                         (r["id"], "recycled",
-                         f"leftover duplicate -> Recycle Bin: "
+                         f"leftover duplicate -> holding folder: "
                          f"{os.path.basename(path)}"[:300], now))
         joblog.log(f"leftover copy recycled (restorable from the Bin): "
                    f"{title}", "warn")

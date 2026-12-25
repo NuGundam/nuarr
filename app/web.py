@@ -977,6 +977,8 @@ async def _startup() -> None:
     asyncio.create_task(arrhealth.watch())
     from . import svcnurse
     asyncio.create_task(svcnurse.watch())
+    from . import keepbin as _kb
+    asyncio.create_task(_kb.watch())
     # nuarr's worker processes below normal priority, idle while Docker is given room
     asyncio.create_task(svcnurse.priority_loop())
     from . import hevcconvert
@@ -11608,6 +11610,37 @@ async def api_bitcut_run():
 def api_bitcut_every(h: float):
     from . import bitcut
     return {"every_h": bitcut.set_every_h(h)}
+
+
+@app.get("/api/keepbin")
+def api_keepbin():
+    """The holding folder: what nuarr removed, kept N days (keepbin.py)."""
+    from . import keepbin
+    return keepbin.snapshot()
+
+
+@app.post("/api/keepbin/restore")
+async def api_keepbin_restore(id: int):
+    from . import keepbin
+    return await asyncio.to_thread(keepbin.restore, id)
+
+
+@app.post("/api/keepbin/delete")
+async def api_keepbin_delete(id: int):
+    from . import keepbin
+    return await asyncio.to_thread(keepbin.purge, id, "deleted by hand")
+
+
+@app.post("/api/keepbin/days")
+def api_keepbin_days(n: int):
+    from . import keepbin
+    return {"days": keepbin.set_days(n)}
+
+
+@app.post("/api/keepbin/on")
+def api_keepbin_on(on: bool):
+    from . import keepbin
+    return {"on": keepbin.set_on(on)}
 
 
 @app.get("/api/dlleft")
@@ -32676,7 +32709,7 @@ const PANE_OF = {ffmpeg:'ffPane', backup:'bkPane',  rules:'rulesPane',
                  pushover:'pushoverPane',
                  ocr:'ocrPane', plexwork:'plexworkPane', ruleschk:'ruleschkPane',
                  process:'processPane', notland:'notlandPane',
-                 updates:'updPane', drivepool:'dpPane',
+                 updates:'updPane', drivepool:'dpPane', keepbin:'keepPane',
                  taskmgr:'tmPane'};
 // DEEP LINKS ARE ALIASES, NOT PANES. Adding 'arrsync' to the table above as a
 // second key for 'arrsPane' blanked the Arrs page: the switcher assigned
@@ -33072,6 +33105,11 @@ function wtab(which){
   if(isMe){
     if(hint) hint.textContent='· metadata';
     paneLoad('meta', loadMetaTab);
+    return;
+  }
+  if(which==='keepbin'){
+    if(hint) hint.textContent='· holding folder';
+    paneLoad('keepbin', loadKeepBin);
     return;
   }
   if(which==='drivepool'){
@@ -53375,7 +53413,7 @@ function dlPaint(){
       already gone (an empty shell) is recycled on its own; one that still holds a video is yours:
       <b>Hand to the arr</b> asks Sonarr or Radarr to import that folder by its own rules - the ARR column is
       whichever of them recognised the name, and the row says what it took once it is done; <b>Delete</b> moves
-      it to the Recycle Bin; <b>Keep</b> stops listing it. Anything touched in the last ${_dl.min_age_h||6} hours is
+      it to the holding folder; <b>Keep</b> stops listing it. Anything touched in the last ${_dl.min_age_h||6} hours is
       left alone - it may still be unpacking.</div>
     ${_dl.error?`<div class="warn" style="font-size:11px">${esc(_dl.error)}</div>`:''}
     ${(()=>{ const nd=rows.filter(r=>(r.advice||{}).rec==='delete').length, nh=rows.filter(r=>(r.advice||{}).rec==='hand').length;
@@ -53430,7 +53468,7 @@ async function dlAct(btn,action){
   // THE ROW BY ITS PATH, NOT A REMEMBERED POSITION: the path is read off the
   // painted row at the moment of the click.
   const tr=btn.closest('tr'), r=dlRows()[+tr.dataset.i]; if(!r) return;
-  if(action==='delete' && !confirm(`Move "${r.name}" (${gb(r.size||0)}) to the Recycle Bin?`)) return;
+  if(action==='delete' && !confirm(`Move "${r.name}" (${gb(r.size||0)}) to the holding folder?`)) return;
   const kind=dlKindOf(r.path);
   _dlBusy.add(r.path); dlPaint();
   let d={}; try{ d=await (await fetch(`/api/dlleft/act?path=${encodeURIComponent(r.path)}&action=${action}&kind=${kind}`,{method:'POST'})).json(); }catch(e){}
@@ -53441,7 +53479,7 @@ async function dlAct(btn,action){
 async function dlBulk(action,btn){
   const paths=[..._dlSel]; if(!paths.length) return;
   const size=dlRows().filter(r=>_dlSel.has(r.path)).reduce((t,r)=>t+(r.size||0),0);
-  if(action==='delete' && !confirm(`Move ${paths.length} folder(s) (${gb(size)}) to the Recycle Bin?`)) return;
+  if(action==='delete' && !confirm(`Move ${paths.length} folder(s) (${gb(size)}) to the holding folder?`)) return;
   const kinds={}; for(const p of paths) kinds[p]=dlKindOf(p);
   paths.forEach(p=>_dlBusy.add(p)); dlPaint();
   let d={}; try{ d=await (await fetch('/api/dlleft/bulk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths,action,kinds})})).json(); }catch(e){}
@@ -53454,6 +53492,69 @@ async function dlScan(btn){
   try{ await fetch('/api/dlleft/scan',{method:'POST'}); }catch(e){}
   dlLoad();
 }
+
+// ---- the holding folder - see keepbin.py ---------------------------------
+// Everything nuarr removes waits here N days, restorable, before it is deleted
+// for good. One hidden folder per drive; emptying the Windows Bin cannot touch it.
+let _kb=null, _kbQ='', _kbBusy=new Set();
+async function loadKeepBin(){
+  const el=document.getElementById('keepPane'); if(!el) return;
+  try{ _kb=await (await fetch('/api/keepbin')).json(); }catch(e){ el.innerHTML='<div class="dim" style="padding:12px">could not load</div>'; return; }
+  kbPaint();
+}
+function kbPaint(){
+  const el=document.getElementById('keepPane'); if(!el||!_kb) return;
+  const q=_kbQ.toLowerCase();
+  const rows=(_kb.held||[]).filter(r=>!q||(r.orig||'').toLowerCase().includes(q));
+  const drv=Object.entries(_kb.drives||{}).map(([k,v])=>`${esc(k)} ${fmt(v.n)} · ${gb(v.size)}`).join(' &nbsp;|&nbsp; ');
+  const st={restored:['#3fb950','put back'],purged:['#8b949e','deleted'],gone:['#e3b341','vanished']};
+  el.innerHTML=`<div style="padding:11px 14px">
+    <div style="font-size:12px;font-weight:600">Holding folder
+      <span class="dim" style="font-weight:400">· ${fmt(_kb.n||0)} item(s), ${gb(_kb.size||0)}${drv?' · '+drv:''}</span></div>
+    <div class="dim" style="font-size:11px;margin:4px 0 8px">Everything nuarr removes - duplicate copies, download
+      leftovers, old subtitle files - is moved here instead of the Windows Recycle Bin: a hidden
+      <span class="mono">.nuarr-keep</span> folder at the root of the same drive, so the move is instant at any size
+      and emptying the Recycle Bin never touches it. <b>Restore</b> puts an item back at the exact path it came from.
+      After the holding period it is deleted for good. A drive nuarr cannot use this way falls back to the Recycle Bin.</div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:8px">
+      <span class="pill ${_kb.on?'p-ok':'p-dim'}" style="cursor:pointer" onclick="kbOn(${_kb.on?0:1})"
+        title="${_kb.on?'removals go to the holding folder':'removals go to the Windows Recycle Bin'}">holding folder ${_kb.on?'ON':'off'}</span>
+      <span>keep for <select onchange="kbDays(this.value)" style="font-size:11px">${[7,14,30,60,90].map(d=>`<option value="${d}" ${d===_kb.days?'selected':''}>${d} days</option>`).join('')}${[7,14,30,60,90].includes(_kb.days)?'':`<option selected>${_kb.days} days</option>`}</select></span>
+      <input placeholder="filter by path" value="${esc(_kbQ)}" oninput="_kbQ=this.value;kbPaint();this.focus()" style="font-size:11px;width:220px">
+      ${_kb.swept_at?`<span class="dim">last sweep ${ago(_kb.swept_at)}</span>`:'<span class="dim">first sweep 15 min after start, then every 6 h</span>'}
+      ${_kb.error?`<span class="err">${esc(_kb.error)}</span>`:''}
+    </div>
+    ${rows.length?`<div class="rowbox scrollbox" style="max-height:520px"><table class="sktbl" style="width:100%;font-size:11.5px;table-layout:fixed">
+      <colgroup><col style="width:auto"><col style="width:75px"><col style="width:80px"><col style="width:80px"><col style="width:150px"></colgroup>
+      <thead><tr class="dim" style="font-size:10.5px"><th class="l">CAME FROM</th><th class="c">SIZE</th><th class="c">REMOVED</th><th class="c">DELETED IN</th><th class="r"></th></tr></thead>
+      <tbody>${rows.map(r=>`<tr>
+        <td class="l" title="${esc(r.orig)}&#10;held as ${esc(r.held)}"><b>${esc(r.name)}</b>${r.is_dir?' <span class="dim">(folder)</span>':''}
+          <div class="dim mono" style="font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.orig)}</div>
+          ${r.who?`<div class="dim" style="font-size:10px">removed by ${esc(r.who)}</div>`:''}</td>
+        <td class="c mono">${gb(r.size||0)}</td>
+        <td class="c dim" title="${esc(new Date(r.at*1000).toLocaleString())}">${ago(r.at)}</td>
+        <td class="c">${r.left_d<=0?'next sweep':Math.ceil(r.left_d)+' d'}</td>
+        <td class="r" style="white-space:nowrap">${_kbBusy.has(r.id)?'<span class="dim">working…</span>':
+          `<button class="rmb" onclick="kbAct(${r.id},'restore')">Restore</button>
+           <button class="rmb" onclick="kbAct(${r.id},'delete')">Delete now</button>`}</td></tr>`).join('')}</tbody></table></div>`
+      :`<div class="dim" style="font-size:11.5px">${q?'nothing matches the filter':'nothing held'}</div>`}
+    ${(_kb.done||[]).length?`<details style="margin-top:10px"><summary class="dim" style="font-size:11px;cursor:pointer">recently put back or deleted (${fmt(_kb.done.length)})</summary>
+      <div style="font-size:11px;margin-top:4px">${_kb.done.map(r=>{const c=st[r.state]||['#8b949e',r.state];
+        return `<div><span class="dim">${ago(r.done_at||r.at)}</span> <span style="color:${c[0]}">${c[1]}</span>
+          <span class="mono" title="${esc(r.note||'')}">${esc(r.orig)}</span> <span class="dim">${gb(r.size||0)}</span></div>`;}).join('')}</div></details>`:''}
+  </div>`;
+}
+async function kbAct(id,action){
+  const r=(_kb.held||[]).find(x=>x.id===id); if(!r) return;
+  if(action==='delete' && !confirm(`Delete "${r.name}" (${gb(r.size||0)}) for good? This cannot be undone.`)) return;
+  _kbBusy.add(id); kbPaint();
+  let d={}; try{ d=await (await fetch(`/api/keepbin/${action}?id=${id}`,{method:'POST'})).json(); }catch(e){}
+  _kbBusy.delete(id);
+  if(!d.ok && d.why) alert(d.why);
+  loadKeepBin();
+}
+async function kbDays(n){ try{ await fetch('/api/keepbin/days?n='+encodeURIComponent(parseInt(n)),{method:'POST'}); }catch(e){} loadKeepBin(); }
+async function kbOn(on){ try{ await fetch('/api/keepbin/on?on='+(on?'true':'false'),{method:'POST'}); }catch(e){} loadKeepBin(); }
 
 // ---- Pushover: the arrs' imports on the phone -----------------------------
 // Same shape as the Tautulli pane: one Connection block with a switch, then
@@ -55465,6 +55566,8 @@ _SETTINGS_NAV = [
                     # which puts it with Libraries and Backup rather than
                     # beside ffmpeg.
                     ("cache",  "Cache folder",      "folder"),
+                    # what nuarr removed, kept before it is deleted for good
+                    ("keepbin", "Holding folder",  "folder"),
                     ("jobs",   "Jobs",              "clock"),
                     ("logs",   "Logs",              "file"),
                     ("updates", "Updates",          "download"),

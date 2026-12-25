@@ -232,7 +232,7 @@ def scan() -> dict:
             listed.append(row)
     if removed:
         joblog.log(f"download leftovers: {len(removed)} empty folder(s) in the completed folder "
-                   f"moved to the Recycle Bin", "info")
+                   f"moved to the holding folder", "info")
     # A SWEEP KEEPS WHAT WAS DONE TO A ROW. The list is rebuilt every janitor
     # pass, and rebuilding it used to forget a hand-off - the row went back to
     # looking untouched five minutes after "Hand to the arr".
@@ -423,7 +423,7 @@ def delete(path: str) -> dict:
     res = fileops.recycle(path)
     if res.ok:
         STATE["listed"] = [x for x in STATE["listed"] if x["path"] != path]
-        joblog.log(f"download leftover moved to the Recycle Bin: {os.path.basename(path)}", "info")
+        joblog.log(f"download leftover moved to the holding folder: {os.path.basename(path)}", "info")
     return {"ok": bool(res.ok), "why": getattr(res, "detail", "") or ""}
 
 

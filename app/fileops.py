@@ -577,6 +577,18 @@ def recycle(path: str) -> OpResult:
     import ctypes
     from ctypes import wintypes
 
+    # THE HOLDING FOLDER FIRST (keepbin.py, 2026-12-24): a rename into
+    # <drive>:\.nuarr-keep, kept 30 days and restorable from its page, so
+    # emptying the Windows Bin can no longer wipe what nuarr removed. None
+    # means it could not (off, network path, rename refused) - then the Bin.
+    try:
+        from . import keepbin
+        held = keepbin.put(path)
+    except Exception:                                            # noqa: BLE001
+        held = None
+    if held is not None:
+        return held
+
     if not os.path.exists(path):
         return OpResult(False, "recycle", "file does not exist")
     if path_too_long(path):
@@ -1388,6 +1400,7 @@ def sweep_strays(roots=None, age_s: float = STRAY_AGE_S,
         if not root or not os.path.isdir(root):
             continue
         for dirpath, _dirs, files in os.walk(root):
+            _dirs[:] = [d for d in _dirs if d != ".nuarr-keep"]
             for f in files:
                 if not (f.startswith(STRAY_PREFIX) or f.endswith(STRAY_SUFFIX)):
                     continue
