@@ -1,6 +1,9 @@
-r"""nuarr - the holding folder: everything nuarr removes waits here first.
+r"""nuarr - the holding folder: what fileops.recycle removes waits here first.
 
-WHY (2026-12-24). Every removal nuarr makes goes through fileops.recycle, which
+NOT here: the old version safe_replace swaps out, scratch files, and what the
+arrs replace.
+
+WHY (2026-12-24). Duplicates, download leftovers and old sidecars go through fileops.recycle, which
 used to hand the file to the Windows Recycle Bin. The Bin is shared with
 everything else on the machine: emptying it by hand to free space wipes what
 nuarr put there too, and a file bigger than the Bin's quota is deleted for

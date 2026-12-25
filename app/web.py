@@ -53494,7 +53494,7 @@ async function dlScan(btn){
 }
 
 // ---- the holding folder - see keepbin.py ---------------------------------
-// Everything nuarr removes waits here N days, restorable, before it is deleted
+// Duplicates, download leftovers and old subtitle files wait here N days, restorable, before they are deleted
 // for good. One hidden folder per drive; emptying the Windows Bin cannot touch it.
 let _kb=null, _kbQ='', _kbBusy=new Set();
 async function loadKeepBin(){
@@ -53511,11 +53511,13 @@ function kbPaint(){
   el.innerHTML=`<div style="padding:11px 14px">
     <div style="font-size:12px;font-weight:600">Holding folder
       <span class="dim" style="font-weight:400">· ${fmt(_kb.n||0)} item(s), ${gb(_kb.size||0)}${drv?' · '+drv:''}</span></div>
-    <div class="dim" style="font-size:11px;margin:4px 0 8px">Everything nuarr removes - duplicate copies, download
-      leftovers, old subtitle files - is moved here instead of the Windows Recycle Bin: a hidden
+    <div class="dim" style="font-size:11px;margin:4px 0 8px">Duplicate copies, download leftovers and
+      old subtitle files that nuarr removes are moved here instead of the Windows Recycle Bin: a hidden
       <span class="mono">.nuarr-keep</span> folder at the root of the same drive, so the move is instant at any size
       and emptying the Recycle Bin never touches it. <b>Restore</b> puts an item back at the exact path it came from.
-      After the holding period it is deleted for good. A drive nuarr cannot use this way falls back to the Recycle Bin.</div>
+      After the holding period it is deleted for good. A drive nuarr cannot use this way falls back to the Recycle Bin.
+      <br><b>Not kept here:</b> the old version of a file nuarr converts or rebuilds (deleted once the new one is in place),
+      nuarr's own temporary files, and files Sonarr or Radarr replace.</div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:8px">
       <span class="pill ${_kb.on?'p-ok':'p-dim'}" style="cursor:pointer" onclick="kbOn(${_kb.on?0:1})"
         title="${_kb.on?'removals go to the holding folder':'removals go to the Windows Recycle Bin'}">holding folder ${_kb.on?'ON':'off'}</span>
